@@ -205,6 +205,14 @@ select:focus-visible {
 
 /* Broken image fallback styling — a graceful placeholder instead of a
    browser broken-image icon when a product's photo fails to load. */
+/* Poster grid cards: the browser skips layout + paint for cards that are
+   off-screen ("auto" remembers each card's real size once it has been shown,
+   so the scrollbar doesn't jump). Big win on long collections on phones. */
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+}
+
 .poster-frame {
   position: relative;
   background: var(--xp-bg-elevated);

@@ -5,51 +5,95 @@ import { fetchAllProducts, getCachedAll } from "../api/products.js";
 import { enhanceCustomImage } from "../api/orders.js";
 import { fitForUpload } from "../api/client.js";
 import { useCart } from "../context/CartContext.jsx";
-import ProductCard from "../components/ProductCard.jsx";
+import { ProductGrid } from "../components/ProductCard.jsx";
 import { flyToCart } from "../components/DealCelebration.jsx";
-import { sortTamilMovies } from "../utils/tamilMoviesOrder.js";
 
 const SORT_OPTIONS = [
+  { id: "shuffle", label: "Shuffle" },
   { id: "newest", label: "Newest" },
   { id: "price-asc", label: "Price: Low to High" },
   { id: "price-desc", label: "Price: High to Low" },
 ];
 
+// Collections open shuffled. The mix is new for every visit (per browser tab)
+// but stays the same while the visitor browses, so going into a poster and
+// pressing Back lands on the same spot. Tapping "Shuffle" again reshuffles.
+function shuffleSeed(fresh = false) {
+  let seed = 0;
+  try {
+    seed = Number(sessionStorage.getItem("xp_shuffle_seed")) || 0;
+  } catch {
+    seed = 0;
+  }
+  if (fresh || !seed) {
+    seed = Math.floor(Math.random() * 2147483646) + 1;
+    try {
+      sessionStorage.setItem("xp_shuffle_seed", String(seed));
+    } catch {
+      // storage unavailable: the shuffle just won't survive a reload
+    }
+  }
+  return seed;
+}
+
+// Stable pseudo-random order: each poster gets a rank from (seed, id).
+function shuffled(list, seed) {
+  const rank = (id) => {
+    let h = (2166136261 ^ seed) >>> 0;
+    for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0x5bd1e995);
+    return (h ^ (h >>> 15)) >>> 0;
+  };
+  return list
+    .map((p) => [rank(String(p.id)), p])
+    .sort((a, b) => a[0] - b[0])
+    .map((e) => e[1]);
+}
+
+const arrange = (list, sort, seed) => (sort === "shuffle" ? shuffled(list, seed) : list);
+
 export default function CategoryPage() {
   const { slug } = useParams();
-  const [sort, setSort] = useState("newest");
+  const [sort, setSort] = useState("shuffle");
+  const [seed, setSeed] = useState(() => shuffleSeed());
+  const apiSort = sort === "shuffle" ? "newest" : sort;
   const categoryName = getCategoryName(slug);
   const isCustomPosters = slug === "customizable-posters";
-  const cacheParams = { category: slug, sort };
-  const cached = isCustomPosters ? null : getCachedAll(cacheParams);
-  const [products, setProducts] = useState(cached ? (slug === "tamil-movies" ? sortTamilMovies(cached.products) : cached.products) : []);
+  const cached = isCustomPosters ? null : getCachedAll({ category: slug, sort: apiSort });
+  const [products, setProducts] = useState(cached ? arrange(cached.products, sort, seed) : []);
   const [total, setTotal] = useState(cached ? cached.total : 0);
   const [loading, setLoading] = useState(!cached);
   const [error, setError] = useState(null);
 
-  // The whole category is loaded at once (no "Load more"). The
-  // customizable-posters "category" isn't backed by real Product documents
-  // (see CustomPosterForm below), so there's nothing to fetch for it.
+  function pickSort(id) {
+    if (id === "shuffle" && sort === "shuffle") setSeed(shuffleSeed(true));
+    setSort(id);
+  }
+
+  // The whole category is fetched at once (it's small JSON), but ProductGrid
+  // only builds the cards a batch at a time. The customizable-posters
+  // "category" isn't backed by real Product documents (see CustomPosterForm
+  // below), so there's nothing to fetch for it.
   useEffect(() => {
     if (isCustomPosters) {
       setLoading(false);
       return;
     }
     let cancelled = false;
-    const hit = getCachedAll({ category: slug, sort });
-    const order = (list) => (slug === "tamil-movies" ? sortTamilMovies(list) : list);
+    const hit = getCachedAll({ category: slug, sort: apiSort });
     if (hit) {
-      setProducts(order(hit.products));
+      setProducts(arrange(hit.products, sort, seed));
       setTotal(hit.total);
       setLoading(false);
     } else {
       setLoading(true);
     }
     setError(null);
-    fetchAllProducts({ category: slug, sort })
+    fetchAllProducts({ category: slug, sort: apiSort })
       .then((data) => {
         if (cancelled) return;
-        setProducts(order(data.products));
+        setProducts(arrange(data.products, sort, seed));
         setTotal(data.total);
       })
       .catch(() => {
@@ -61,7 +105,7 @@ export default function CategoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [slug, sort, isCustomPosters]);
+  }, [slug, sort, apiSort, seed, isCustomPosters]);
 
   if (isCustomPosters) {
     return <CustomPosterForm />;
@@ -81,7 +125,7 @@ export default function CategoryPage() {
           {SORT_OPTIONS.map((opt) => (
             <button
               key={opt.id}
-              onClick={() => setSort(opt.id)}
+              onClick={() => pickSort(opt.id)}
               className={`border px-3 py-2 text-xs transition-colors ${
                 sort === opt.id
                   ? "border-[var(--xp-accent)] bg-[var(--xp-accent)] text-[#0c0b09]"
@@ -106,13 +150,7 @@ export default function CategoryPage() {
       )}
 
       {!error && products.length > 0 && (
-        <>
-          <div className="mt-10 grid grid-cols-2 gap-x-4 gap-y-8 sm:grid-cols-3 md:grid-cols-4">
-            {products.map((product) => (
-              <ProductCard key={product.id} product={product} className="w-full" />
-            ))}
-          </div>
-        </>
+        <ProductGrid key={`${slug}|${sort}|${seed}`} listKey={`${slug}|${sort}|${seed}`} products={products} />
       )}
     </div>
   );

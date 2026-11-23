@@ -1,7 +1,7 @@
 ﻿import { useEffect, useState } from "react";
 import { useSearchParams, Link } from "react-router-dom";
 import { fetchAllProducts, getCachedAll } from "../api/products.js";
-import ProductCard from "../components/ProductCard.jsx";
+import { ProductGrid } from "../components/ProductCard.jsx";
 import LoadingScreen from "../components/LoadingScreen.jsx";
 
 export default function SearchResults() {
@@ -67,15 +67,7 @@ export default function SearchResults() {
         </div>
       )}
 
-      {!error && results.length > 0 && (
-        <>
-          <div className="mt-10 grid grid-cols-2 gap-x-4 gap-y-8 sm:grid-cols-3 md:grid-cols-4">
-            {results.map((product) => (
-              <ProductCard key={product.id} product={product} className="w-full" />
-            ))}
-          </div>
-        </>
-      )}
+      {!error && results.length > 0 && <ProductGrid key={query} listKey={`q|${query}`} products={results} />}
     </div>
   );
 }

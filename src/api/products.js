@@ -1,5 +1,33 @@
 import apiClient from "./client.js";
 
+// Many posters were uploaded more than once (the same image in the same
+// collection - e.g. 341 extra copies in Tamil Movies). Until those copies are
+// deleted from the database, every listing hides them, using the list in
+// src/data/duplicatePosters.json (last 12 characters of each extra copy's id).
+// The list loads as its own tiny chunk *in parallel* with the API call, so it
+// never slows a page down and isn't in the main bundle.
+let hiddenPromise;
+function loadHidden() {
+  if (!hiddenPromise) {
+    hiddenPromise = import("../data/duplicatePosters.json")
+      .then((m) => ({ ids: new Set(m.default.hide), counts: m.default.counts || {} }))
+      .catch(() => ({ ids: new Set(), counts: {} }));
+  }
+  return hiddenPromise;
+}
+
+// Drops known duplicate uploads, plus anything repeated within this list
+// (same id or same image URL).
+function dedupe(list, hidden) {
+  const seen = new Set();
+  return (list || []).filter((p) => {
+    if (!p || hidden.ids.has(String(p.id).slice(-12)) || seen.has(p.id) || (p.image && seen.has(p.image))) return false;
+    seen.add(p.id);
+    if (p.image) seen.add(p.image);
+    return true;
+  });
+}
+
 // Returns { products, total, page, pageSize, totalPages }
 export async function fetchProducts({ category, sort, q, page, limit } = {}) {
   const params = {};
@@ -8,26 +36,34 @@ export async function fetchProducts({ category, sort, q, page, limit } = {}) {
   if (q) params.q = q;
   if (page) params.page = page;
   if (limit) params.limit = limit;
-  const { data } = await apiClient.get("/products", { params });
-  return data;
+  const [{ data }, hidden] = await Promise.all([apiClient.get("/products", { params }), loadHidden()]);
+  const products = dedupe(data.products, hidden);
+  return { ...data, products, total: Math.max(0, data.total - (data.products.length - products.length)) };
 }
 
 export async function fetchFeaturedProducts() {
-  const { data } = await apiClient.get("/products/featured");
-  return data;
+  const [{ data }, hidden] = await Promise.all([apiClient.get("/products/featured"), loadHidden()]);
+  return dedupe(data, hidden);
 }
 
 // Returns { [categorySlug]: [product, ...] } - up to `limit` newest per
-// category, for the homepage collection rows.
+// category, for the homepage collection rows. Asks for a few extra so each
+// row is still full after duplicates are dropped.
 export async function fetchHomeSections(limit = 10) {
-  const { data } = await apiClient.get("/products/sections", { params: { limit } });
-  return data;
+  const [{ data }, hidden] = await Promise.all([
+    apiClient.get("/products/sections", { params: { limit: limit + 8 } }),
+    loadHidden(),
+  ]);
+  return Object.fromEntries(Object.entries(data || {}).map(([k, v]) => [k, dedupe(v, hidden).slice(0, limit)]));
 }
 
 // Returns { [categorySlug]: { count, cover } } for the /collections tiles.
+// Counts leave out the hidden duplicate copies.
 export async function fetchCollectionsSummary() {
-  const { data } = await apiClient.get("/products/collections-summary");
-  return data;
+  const [{ data }, hidden] = await Promise.all([apiClient.get("/products/collections-summary"), loadHidden()]);
+  return Object.fromEntries(
+    Object.entries(data || {}).map(([k, v]) => [k, v ? { ...v, count: Math.max(0, (v.count || 0) - (hidden.counts[k] || 0)) } : v])
+  );
 }
 
 export async function fetchProduct(id) {
@@ -36,8 +72,11 @@ export async function fetchProduct(id) {
 }
 
 export async function fetchRelatedProducts(id, limit = 6) {
-  const { data } = await apiClient.get(`/products/${id}/related`, { params: { limit } });
-  return data;
+  const [{ data }, hidden] = await Promise.all([
+    apiClient.get(`/products/${id}/related`, { params: { limit: limit + 6 } }),
+    loadHidden(),
+  ]);
+  return dedupe((data || []).filter((p) => p.id !== id), hidden).slice(0, limit);
 }
 
 export async function submitReview(id, { name, rating, comment }) {
@@ -72,7 +111,8 @@ export async function fetchAllProducts(params = {}) {
     );
     products = products.concat(...rest.map((r) => r.products));
   }
-  const result = { products, total: first.total };
+  products = dedupe(products, await loadHidden()); // also catches repeats across pages
+  const result = { products, total: products.length };
   allCache.set(key, result);
   return result;
 }
