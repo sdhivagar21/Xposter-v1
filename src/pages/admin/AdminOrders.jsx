@@ -347,6 +347,118 @@ async function localAiUpscale(blob, sizeSlug, fit, onStage) {
   return { blob: out, width: w, height: h };
 }
 
+// --- One print file, the same way for the single and the bulk tool ----------
+// Cloud AI first (while this month's limit lasts), falling back to the free AI
+// in this browser; "local" goes straight to the free AI. `file` is a File or
+// Blob, or null to use `link`. Returns { blob, info, local }.
+async function serverPrint(image, link, size, fit, extra = {}) {
+  const fd = new FormData();
+  fd.append("size", size);
+  fd.append("fit", fit);
+  if (image) {
+    const fitted = await fitForUpload(image);
+    fd.append("image", fitted, fitted.name || "image.jpg");
+  } else fd.append("imageLink", link);
+  for (const [k, v] of Object.entries(extra)) fd.append(k, v);
+  return makePrintFile(fd);
+}
+
+async function localPrint({ file, link, size, fit, onStage }) {
+  onStage("Getting the image…");
+  const source = file || (await fetchPrintSource(link));
+  const ai = await localAiUpscale(source, size, fit, onStage);
+  onStage("Finishing the print file…");
+  if (!ai) return { ...(await serverPrint(source, null, size, fit)), local: false };
+  const out = await serverPrint(ai.blob, null, size, fit, { ai: "local" });
+  // Report the real original size, not the AI-enlarged one we sent.
+  return { ...out, info: { ...out.info, originalWidth: ai.width, originalHeight: ai.height, upscaled: true }, local: true };
+}
+
+async function printOne({ file, link, size, fit, engine, cloudLeft, onStage }) {
+  if (engine === "local" || !cloudLeft) return localPrint({ file, link, size, fit, onStage });
+  onStage(`AI-enhancing to ${PRINT_SIZES.find((x) => x.slug === size).label} at 300 DPI…`);
+  const out = await serverPrint(file, file ? null : link, size, fit);
+  // The image needed AI but the cloud couldn't (limit reached / not
+  // available): do it with the free AI on this computer instead.
+  if (["limit", "error", "off"].includes(out.info.aiStatus)) return localPrint({ file, link, size, fit, onStage });
+  return { ...out, local: out.info.aiStatus === "local" };
+}
+
+function printFileName(base, sizeSlug, local) {
+  const label = PRINT_SIZES.find((x) => x.slug === sizeSlug).label;
+  return `${String(base || "xposters").replace(/\.[^.]+$/, "").replace(/[^\w-]+/g, "-").slice(0, 40) || "xposters"}_${label}${local ? "_AI" : ""}_print.jpg`;
+}
+
+// --- Minimal ZIP writer (stored, no compression - JPEGs don't shrink) -------
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// files: [{ name, blob }] -> one .zip Blob. Each file's bytes are read once
+// for the checksum; the Blobs themselves go straight into the result.
+async function makeZip(files) {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2);
+  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name);
+    const size = f.blob.size;
+    const crc = crc32(new Uint8Array(await f.blob.arrayBuffer()));
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0800, true); // UTF-8 names
+    local.setUint16(8, 0, true); // stored
+    local.setUint16(10, dosTime, true);
+    local.setUint16(12, dosDate, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, size, true);
+    local.setUint32(22, size, true);
+    local.setUint16(26, name.length, true);
+    local.setUint16(28, 0, true);
+    parts.push(local.buffer, name, f.blob);
+    const cd = new DataView(new ArrayBuffer(46));
+    cd.setUint32(0, 0x02014b50, true);
+    cd.setUint16(4, 20, true);
+    cd.setUint16(6, 20, true);
+    cd.setUint16(8, 0x0800, true);
+    cd.setUint16(10, 0, true);
+    cd.setUint16(12, dosTime, true);
+    cd.setUint16(14, dosDate, true);
+    cd.setUint32(16, crc, true);
+    cd.setUint32(20, size, true);
+    cd.setUint32(24, size, true);
+    cd.setUint16(28, name.length, true);
+    cd.setUint32(42, offset, true);
+    central.push(cd.buffer, name);
+    offset += 30 + name.length + size;
+  }
+  const cdSize = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer], { type: "application/zip" });
+}
+
 export function AdminPrintTool() {
   const [params] = useSearchParams();
   const startSrc = params.get("src") || "";
@@ -363,6 +475,7 @@ export function AdminPrintTool() {
   const [result, setResult] = useState(null); // { url, info, name }
   const [usage, setUsage] = useState(null);
   const [dragOver, setDragOver] = useState(false);
+  const [view, setView] = useState("single"); // "single" | "bulk"
   const inputRef = useRef(null);
   const autoRan = useRef(false);
 
@@ -390,38 +503,11 @@ export function AdminPrintTool() {
   const cloudLeft = usage ? usage.enabled && usage.used < usage.limit : true;
 
   function finish({ blob, info }, nextSize, local) {
-    const base = mode === "upload" ? file.name.replace(/\.[^.]+$/, "") : "xposters";
-    const label = PRINT_SIZES.find((x) => x.slug === nextSize).label;
     setResult({
       url: URL.createObjectURL(blob),
       info: { ...info, bytes: info.bytes || blob.size },
-      name: `${base.replace(/[^\w-]+/g, "-").slice(0, 40)}_${label}${local ? "_AI" : ""}_print.jpg`,
+      name: printFileName(mode === "upload" ? file.name : "xposters", nextSize, local),
     });
-  }
-
-  async function sendToServer(image, nextSize, extra = {}) {
-    const fd = new FormData();
-    fd.append("size", nextSize);
-    fd.append("fit", fit);
-    if (image) {
-      const fitted = await fitForUpload(image);
-      fd.append("image", fitted, fitted.name || "image.jpg");
-    }
-    else fd.append("imageLink", link.trim());
-    for (const [k, v] of Object.entries(extra)) fd.append(k, v);
-    return makePrintFile(fd);
-  }
-
-  // Free AI here in the browser, then the server finishes it to 300 DPI.
-  async function runLocal(nextSize) {
-    setStage("Getting the image…");
-    const source = mode === "upload" ? file : await fetchPrintSource(link.trim());
-    const ai = await localAiUpscale(source, nextSize, fit, setStage);
-    setStage("Finishing the print file…");
-    if (!ai) return { ...(await sendToServer(source, nextSize)), local: false };
-    const out = await sendToServer(ai.blob, nextSize, { ai: "local" });
-    // Report the real original size, not the AI-enlarged one we sent.
-    return { ...out, info: { ...out.info, originalWidth: ai.width, originalHeight: ai.height, upscaled: true }, local: true };
   }
 
   async function run(nextSize = size) {
@@ -431,20 +517,17 @@ export function AdminPrintTool() {
     setError(null);
     setResult(null);
     try {
-      let out;
-      if (engine === "local" || !cloudLeft) {
-        out = await runLocal(nextSize);
-      } else {
-        setStage(`AI-enhancing to ${PRINT_SIZES.find((x) => x.slug === nextSize).label} at 300 DPI…`);
-        out = await sendToServer(mode === "upload" ? file : null, nextSize);
-        // The image needed AI but the cloud couldn't (limit reached / not
-        // available): do it with the free AI on this computer instead.
-        if (["limit", "error", "off"].includes(out.info.aiStatus)) {
-          out = await runLocal(nextSize);
-        }
-        refreshUsage();
-      }
-      finish(out, nextSize, out.local || out.info.aiStatus === "local");
+      const out = await printOne({
+        file: mode === "upload" ? file : null,
+        link: link.trim(),
+        size: nextSize,
+        fit,
+        engine,
+        cloudLeft,
+        onStage: setStage,
+      });
+      if (engine !== "local" && cloudLeft) refreshUsage();
+      finish(out, nextSize, out.local);
     } catch (err) {
       setError(err.response?.data?.message || err.message || "Couldn't make the print file - please try again.");
     } finally {
@@ -495,6 +578,18 @@ export function AdminPrintTool() {
         </p>
       )}
 
+      <div className="mt-6 flex max-w-md gap-2">
+        <button type="button" className={tab(view === "single")} onClick={() => setView("single")}>
+          One image
+        </button>
+        <button type="button" className={tab(view === "bulk")} onClick={() => setView("bulk")}>
+          Bulk (many at once)
+        </button>
+      </div>
+
+      {view === "bulk" ? (
+        <BulkPrint cloudLeft={cloudLeft} refreshUsage={refreshUsage} />
+      ) : (
       <div className="mt-8 grid gap-8 md:grid-cols-[1fr_1.1fr]">
         {/* Before / after */}
         <div>
@@ -634,6 +729,387 @@ export function AdminPrintTool() {
           </div>
         </div>
       </div>
+      )}
     </AdminLayout>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Bulk print files: drop many images or paste many links (one per line,
+// Pinterest pins too), pick a size for all (any single file can have its own
+// size), page fit and AI, then make them one after another - the free AI on
+// this computer is heavy, so one at a time keeps the browser responsive.
+// Every finished file can be downloaded on its own, or all of them in one ZIP.
+// ---------------------------------------------------------------------------
+let bulkSeq = 0;
+
+function BulkPrint({ cloudLeft, refreshUsage }) {
+  const [items, setItems] = useState([]);
+  const [size, setSize] = useState("a4");
+  const [fit, setFit] = useState("");
+  const [engine, setEngine] = useState("auto");
+  const [linkText, setLinkText] = useState("");
+  const [running, setRunning] = useState(false);
+  const [zipping, setZipping] = useState(false);
+  const [message, setMessage] = useState(null);
+  const [dragOver, setDragOver] = useState(false);
+  const stopRef = useRef(false);
+  // The running loop reads the latest list and settings through these.
+  const itemsRef = useRef(items);
+  const settingsRef = useRef({ fit, engine, cloudLeft });
+  useEffect(() => {
+    itemsRef.current = items;
+    settingsRef.current = { fit, engine, cloudLeft };
+  });
+
+  // Free the previews and finished files when leaving the page.
+  useEffect(
+    () => () => {
+      for (const it of itemsRef.current) {
+        if (it.preview && it.kind === "file") URL.revokeObjectURL(it.preview);
+        if (it.result) URL.revokeObjectURL(it.result.url);
+      }
+    },
+    []
+  );
+
+  const patch = (id, change) => setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...change } : it)));
+  const newItem = (fields) => ({ id: `bp${++bulkSeq}`, size, status: "waiting", stage: "", result: null, error: null, ...fields });
+
+  function addFiles(list) {
+    const all = Array.from(list || []);
+    const files = all.filter((f) => (f.type || "").startsWith("image/"));
+    if (files.length) setItems((prev) => [...prev, ...files.map((file) => newItem({ kind: "file", file, name: file.name, preview: URL.createObjectURL(file) }))]);
+    const skipped = all.length - files.length;
+    setMessage(skipped ? `Skipped ${skipped} file${skipped === 1 ? "" : "s"} that ${skipped === 1 ? "isn't an image" : "aren't images"}.` : null);
+  }
+
+  function addLinks() {
+    const links = [];
+    let bad = 0;
+    for (const line of linkText.split(/\n+/)) {
+      const t = line.trim();
+      if (!t) continue;
+      const urls = t.match(/https?:\/\/\S+/gi) || [/^(?:[\w-]+\.)+[a-z]{2,}(?:\/\S*)?$/i.test(t) ? `https://${t}` : t];
+      for (const u of urls) {
+        const clean = u.replace(/[)\].,'"]+$/, "");
+        if (/^https?:\/\/\S+\.\S+$/i.test(clean)) links.push(clean);
+        else bad++;
+      }
+    }
+    if (!links.length) {
+      setMessage(bad ? "Those don't look like image links - one link per line." : "Paste at least one link.");
+      return;
+    }
+    setItems((prev) => [
+      ...prev,
+      ...links.map((link) =>
+        newItem({ kind: "link", link, name: link, preview: /^https:\/\/res\.cloudinary\.com\//.test(link) ? link : null })
+      ),
+    ]);
+    setLinkText("");
+    setMessage(bad ? `Added ${links.length}. Skipped ${bad} line${bad === 1 ? "" : "s"} that ${bad === 1 ? "isn't a link" : "aren't links"}.` : null);
+  }
+
+  // A new size for all: every file that hasn't been made yet follows it.
+  function changeSize(slug) {
+    setSize(slug);
+    setItems((prev) => prev.map((it) => (it.status === "waiting" || it.status === "error" ? { ...it, size: slug } : it)));
+  }
+
+  function changeItemSize(id, slug) {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== id || it.size === slug || it.status === "working") return it;
+        if (it.result) URL.revokeObjectURL(it.result.url);
+        return { ...it, size: slug, status: "waiting", result: null, error: null };
+      })
+    );
+  }
+
+  function removeItem(id) {
+    setItems((prev) => {
+      const it = prev.find((i) => i.id === id);
+      if (it && it.status === "working") return prev;
+      if (it?.kind === "file" && it.preview) URL.revokeObjectURL(it.preview);
+      if (it?.result) URL.revokeObjectURL(it.result.url);
+      return prev.filter((i) => i.id !== id);
+    });
+  }
+
+  function clearDone() {
+    setItems((prev) => {
+      for (const it of prev) {
+        if (it.status !== "done") continue;
+        if (it.kind === "file" && it.preview) URL.revokeObjectURL(it.preview);
+        if (it.result) URL.revokeObjectURL(it.result.url);
+      }
+      return prev.filter((i) => i.status !== "done");
+    });
+  }
+
+  // Makes every waiting file, one after another, until done or stopped.
+  async function runAll() {
+    if (running) return;
+    setRunning(true);
+    setMessage(null);
+    stopRef.current = false;
+    const usedNames = new Set(itemsRef.current.filter((i) => i.result).map((i) => i.result.name));
+    const tried = new Set();
+    try {
+      for (;;) {
+        if (stopRef.current) break;
+        const it = itemsRef.current.find((i) => i.status === "waiting" && !tried.has(i.id));
+        if (!it) break;
+        tried.add(it.id);
+        const { fit: f, engine: e, cloudLeft: c } = settingsRef.current;
+        patch(it.id, { status: "working", stage: "Starting…", error: null });
+        try {
+          const out = await printOne({
+            file: it.kind === "file" ? it.file : null,
+            link: it.link,
+            size: it.size,
+            fit: f,
+            engine: e,
+            cloudLeft: c,
+            onStage: (stage) => patch(it.id, { stage }),
+          });
+          let name = printFileName(it.kind === "file" ? it.file.name : "xposters", it.size, out.local);
+          for (let n = 2; usedNames.has(name); n++) name = name.replace(/(_\d+)?\.jpg$/, `_${n}.jpg`);
+          usedNames.add(name);
+          patch(it.id, {
+            status: "done",
+            stage: "",
+            result: { url: URL.createObjectURL(out.blob), blob: out.blob, info: { ...out.info, bytes: out.info.bytes || out.blob.size }, name },
+          });
+          if (e !== "local" && c) refreshUsage();
+        } catch (err) {
+          patch(it.id, { status: "error", stage: "", error: err.response?.data?.message || err.message || "Couldn't make this one." });
+        }
+      }
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function downloadZip() {
+    const done = itemsRef.current.filter((i) => i.status === "done" && i.result);
+    if (!done.length) return;
+    setZipping(true);
+    try {
+      const zip = await makeZip(done.map((i) => ({ name: i.result.name, blob: i.result.blob })));
+      const url = URL.createObjectURL(zip);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `xposters-print-files-${done.length}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch {
+      setMessage("Couldn't build the ZIP - download the files one by one instead.");
+    } finally {
+      setZipping(false);
+    }
+  }
+
+  const waiting = items.filter((i) => i.status === "waiting").length;
+  const done = items.filter((i) => i.status === "done");
+  const failed = items.filter((i) => i.status === "error").length;
+  const doneBytes = done.reduce((n, i) => n + (i.result?.blob.size || 0), 0);
+  const chip = (active) =>
+    `border px-3 py-2 text-left text-xs transition-colors ${
+      active ? "border-[var(--xp-accent)] bg-[var(--xp-accent)] text-[#0c0b09]" : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)]"
+    }`;
+
+  return (
+    <div className="mt-8 space-y-8">
+      <div className="grid gap-8 md:grid-cols-2">
+        <div className="space-y-4">
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              addFiles(e.dataTransfer.files);
+            }}
+            className={`flex cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-4 py-7 text-center text-sm transition-colors ${
+              dragOver ? "border-[var(--xp-accent)] bg-[var(--xp-accent)]/10" : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)]"
+            }`}
+          >
+            <span className="text-[var(--xp-accent-bright)]">Drop many images here or click to choose</span>
+            <span className="text-xs text-white/50">JPG, PNG or WEBP - as many as you like</span>
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              className="sr-only"
+              onChange={(e) => {
+                addFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          <div>
+            <textarea
+              rows={3}
+              value={linkText}
+              onChange={(e) => setLinkText(e.target.value)}
+              placeholder={"Or paste links, one per line (Pinterest pins work too)"}
+              className="w-full resize-y border border-[var(--xp-border-strong)] bg-transparent px-3 py-2.5 text-sm outline-none focus:border-[var(--xp-accent)]"
+            />
+            <button type="button" onClick={addLinks} className="btn-outline mt-2 px-4 py-2 text-xs">
+              Add links
+            </button>
+          </div>
+          {message && (
+            <p role="alert" className="form-error">
+              {message}
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-5">
+          <div>
+            <p className="mb-2 text-xs text-white/60">Print size for all (300 DPI) - change any single file below</p>
+            <div className="grid grid-cols-3 gap-2">
+              {PRINT_SIZES.map((x) => (
+                <button key={x.slug} type="button" className={chip(size === x.slug)} onClick={() => changeSize(x.slug)}>
+                  <span className="block text-sm font-semibold">{x.label}</span>
+                  <span className="block opacity-75">{x.px}px</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <p className="mb-2 text-xs text-white/60">Page</p>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {FITS.map((x) => (
+                <button key={x.id || "keep"} type="button" className={chip(fit === x.id)} onClick={() => setFit(x.id)}>
+                  <span className="block font-semibold">{x.label}</span>
+                  <span className="block opacity-75">{x.hint}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <p className="mb-2 text-xs text-white/60">AI for small images</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {ENGINES.map((x) => (
+                <button key={x.id} type="button" className={chip(engine === x.id)} onClick={() => setEngine(x.id)}>
+                  <span className="block font-semibold">{x.label}</span>
+                  <span className="block opacity-75">{x.hint}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 border-t border-[var(--xp-border)] pt-5">
+        {running ? (
+          <button type="button" onClick={() => (stopRef.current = true)} className="btn-outline px-6 py-3 text-sm">
+            Stop after this one
+          </button>
+        ) : (
+          <button type="button" onClick={runAll} disabled={!waiting} className="btn-primary px-6 py-3 text-sm font-semibold disabled:opacity-50">
+            {waiting ? `Make ${waiting} print file${waiting === 1 ? "" : "s"}` : "Add images to start"}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={downloadZip}
+          disabled={!done.length || zipping}
+          className="btn-primary px-6 py-3 text-sm font-semibold disabled:opacity-50"
+        >
+          {zipping ? "Building ZIP…" : `⬇ Download all as ZIP${done.length ? ` (${done.length} · ${formatMB(doneBytes)})` : ""}`}
+        </button>
+        {done.length > 0 && !running && (
+          <button type="button" onClick={clearDone} className="text-xs text-white/60 underline-offset-2 hover:text-white hover:underline">
+            Clear finished
+          </button>
+        )}
+        <span className="text-xs text-white/55">
+          {items.length > 0 && `${done.length} of ${items.length} done`}
+          {failed > 0 && ` · ${failed} failed`}
+        </span>
+      </div>
+
+      {items.length > 0 && (
+        <ul className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+          {items.map((it) => {
+            const thumb = it.result?.url || it.preview;
+            const label = PRINT_SIZES.find((x) => x.slug === it.size).label;
+            return (
+              <li key={it.id} className="border border-[var(--xp-border)] p-2">
+                <div className="poster-frame relative flex aspect-[3/4] items-center justify-center overflow-hidden bg-black/30">
+                  {thumb ? (
+                    <img src={thumb} alt={it.name} loading="lazy" className="loaded h-full w-full object-contain" />
+                  ) : (
+                    <span className="poster-fallback break-all px-3 text-center text-[11px]">{it.name}</span>
+                  )}
+                  {it.status === "working" && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 px-3 text-center">
+                      <span className="h-6 w-6 animate-spin rounded-full border-2 border-[var(--xp-accent)] border-t-transparent" />
+                      <span className="text-[11px] text-[var(--xp-accent-bright)]">{it.stage || `Making ${label}…`}</span>
+                    </div>
+                  )}
+                  {it.status === "error" && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80 px-3 text-center">
+                      <span className="text-[11px] text-amber-300">{it.error}</span>
+                      <button type="button" onClick={() => patch(it.id, { status: "waiting", error: null })} className="btn-outline px-3 py-1.5 text-xs">
+                        Try again
+                      </button>
+                    </div>
+                  )}
+                  {it.status !== "working" && (
+                    <button
+                      type="button"
+                      onClick={() => removeItem(it.id)}
+                      aria-label="Remove"
+                      className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-sm text-white/85 hover:bg-black hover:text-white"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <select
+                    value={it.size}
+                    disabled={it.status === "working"}
+                    onChange={(e) => changeItemSize(it.id, e.target.value)}
+                    aria-label="Print size for this file"
+                    className="border border-[var(--xp-border-strong)] bg-transparent px-2 py-1.5 text-xs outline-none focus:border-[var(--xp-accent)]"
+                  >
+                    {PRINT_SIZES.map((x) => (
+                      <option key={x.slug} value={x.slug} className="bg-[#0c0b09]">
+                        {x.label}
+                      </option>
+                    ))}
+                  </select>
+                  {it.status === "done" ? (
+                    <a href={it.result.url} download={it.result.name} className="text-xs text-[var(--xp-accent-bright)] underline-offset-2 hover:underline">
+                      ⬇ Download
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-white/50">{it.status === "waiting" ? "Waiting" : it.status === "working" ? "Working…" : "Failed"}</span>
+                  )}
+                </div>
+                {it.status === "done" && (
+                  <p className="mt-1 text-[11px] leading-snug text-white/50">
+                    {it.result.info.width} × {it.result.info.height}px · {formatMB(it.result.info.bytes)}
+                    {it.result.info.upscaled ? " · AI-enhanced" : ""}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
   );
 }

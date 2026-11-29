@@ -196,272 +196,338 @@ function cleanLink(raw) {
 }
 const isPinterestLink = (link) => /^https?:\/\/(?:[\w-]+\.)*(?:pinterest\.[a-z.]+|pin\.it|pinimg\.com)\//i.test(link);
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PHONE_RE = /^\d{10}$/;
-
 // The "Customizable Posters" category has no real product listing - it's an
 // upload form instead. Kept inside CategoryPage (rather than a separate
 // page/route) since /collections/:slug already routes every category slug
 // here, customizable-posters included.
+//
+// Customers can add one image or a whole batch at once: any number of files,
+// or links pasted one per line (Pinterest pins too). Every image is sent to
+// the backend, which upscales/cleans it to 300 DPI for its print size and
+// hosts the result, so the customer sees the print-ready poster before adding
+// it. One size applies to the whole batch, and any single poster can be
+// switched to another size (which enhances that one again). Images are
+// enhanced a couple at a time in the background; if the backend says it's
+// busy (429) the queue pauses for a minute and then carries on by itself.
+const ENHANCE_AT_ONCE = 2;
+const BUSY_PAUSE_MS = 60 * 1000;
+let customSeq = 0;
+
+function linksIn(text) {
+  const found = [];
+  let bad = 0;
+  for (const line of String(text || "").split(/\n+/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const urls = trimmed.match(/https?:\/\/\S+/gi);
+    const candidates = urls || [cleanLink(trimmed)];
+    for (const c of candidates) {
+      const link = cleanLink(c);
+      if (/^https?:\/\/\S+\.\S+$/i.test(link)) found.push(link);
+      else bad++;
+    }
+  }
+  return { links: found, bad };
+}
+
+// An <img> that fades in once loaded (the shared .poster-frame CSS starts
+// images at opacity 0 and reveals them when .loaded is added).
+function FadeImg({ src, alt }) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      className={`h-full w-full object-contain ${loaded ? "loaded" : ""}`}
+      onLoad={() => setLoaded(true)}
+      onError={(e) => {
+        e.currentTarget.style.display = "none";
+      }}
+    />
+  );
+}
+
 function CustomPosterForm() {
   const [mode, setMode] = useState("upload"); // "upload" | "link"
-  const [file, setFile] = useState(null);
-  const [filePreview, setFilePreview] = useState(null);
-  // Tracks whether the current preview <img> has actually finished loading,
-  // so it can pick up the .loaded class the shared .poster-frame CSS relies
-  // on (that CSS starts every image at opacity: 0 and only reveals it once
-  // .loaded is added - PosterImage.jsx does the same thing for product
-  // photos). Reset to false whenever the preview source changes, so a new
-  // pick/link doesn't render with the previous image's visibility.
-  const [previewLoaded, setPreviewLoaded] = useState(false);
-  const [imageLink, setImageLink] = useState("");
-  const [selectedSize, setSelectedSize] = useState(SIZES[0]);
+  const [items, setItems] = useState([]);
+  const [batchSize, setBatchSize] = useState(SIZES[0].slug);
+  const [linkText, setLinkText] = useState("");
   const [notes, setNotes] = useState("");
-  const [errors, setErrors] = useState({});
-  const { addToCart } = useCart();
+  const [message, setMessage] = useState(null);
+  const [paused, setPaused] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [wake, setWake] = useState(0);
+  const { addManyToCart } = useCart();
   const fileInputRef = useRef(null);
+  const inflight = useRef(new Set());
+  const pausedUntil = useRef(0);
 
-  // Enhancement: as soon as there's an image (and again if the size changes)
-  // it's sent to the backend, which upscales/cleans it to 300 DPI for that
-  // size and hosts the result. The customer sees the enhanced image before
-  // submitting, and the order then just references it.
-  const [enhanced, setEnhanced] = useState(null);
-  const [enhancing, setEnhancing] = useState(false);
-  const [enhanceError, setEnhanceError] = useState(null);
-  const enhanceRun = useRef(0);
+  const sizeOf = (slug) => SIZES.find((s) => s.slug === slug) || SIZES[0];
+  const patch = (id, change) =>
+    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...(typeof change === "function" ? change(it) : change) } : it)));
 
+  // The enhance queue: whenever the list changes (or a job finishes), start
+  // waiting images until ENHANCE_AT_ONCE are running.
   useEffect(() => {
-    const link = cleanLink(imageLink);
-    const hasSource = mode === "upload" ? !!file : /^https?:\/\/\S+\.\S+$/i.test(link);
-    setEnhanced(null);
-    setEnhanceError(null);
-    if (!hasSource) {
-      setEnhancing(false);
-      return;
+    const wait = pausedUntil.current - Date.now();
+    if (wait > 0) {
+      const t = setTimeout(() => setWake((w) => w + 1), wait + 50);
+      return () => clearTimeout(t);
     }
-    const run = ++enhanceRun.current;
-    setEnhancing(true);
-    const timer = setTimeout(
-      async () => {
-        const fd = new FormData();
-        fd.append("size", selectedSize.slug);
-        if (mode === "upload") fd.append("image", await fitForUpload(await shrinkForUpload(file)));
-        else fd.append("imageLink", link);
-        if (run !== enhanceRun.current) return;
-        enhanceCustomImage(fd)
-          .then((data) => {
-            if (run !== enhanceRun.current) return;
-            setEnhanced(data);
-            setPreviewLoaded(false);
-          })
-          .catch((err) => {
-            if (run !== enhanceRun.current) return;
-            setEnhanceError(
-              err.response?.data?.message || "Couldn't enhance that image right now - please try again."
-            );
-          })
-          .finally(() => {
-            if (run === enhanceRun.current) setEnhancing(false);
-          });
-      },
-      mode === "link" ? 800 : 0
-    );
-    return () => clearTimeout(timer);
-  }, [mode, file, imageLink, selectedSize]);
+    for (const it of items) {
+      if (inflight.current.size >= ENHANCE_AT_ONCE) break;
+      if (it.status === "waiting" && !inflight.current.has(it.id)) enhanceOne(it);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, wake]);
 
-  function handleFileChange(e) {
-    const picked = e.target.files?.[0];
-    if (!picked) return;
-    setFile(picked);
-    setImageLink("");
-    setPreviewLoaded(false);
-    setFilePreview(URL.createObjectURL(picked));
-  }
+  // Free the local previews when the form goes away.
+  const itemsRef = useRef(items);
+  useEffect(() => {
+    itemsRef.current = items;
+  });
+  useEffect(
+    () => () => {
+      for (const it of itemsRef.current) if (it.kind === "file" && it.preview) URL.revokeObjectURL(it.preview);
+    },
+    []
+  );
 
-  function handleModeChange(next) {
-    setMode(next);
-    setPreviewLoaded(false);
-    if (next === "upload") {
-      setImageLink("");
-    } else {
-      setFile(null);
-      setFilePreview(null);
+  async function enhanceOne(it) {
+    inflight.current.add(it.id);
+    const size = it.size;
+    patch(it.id, { status: "enhancing", error: null });
+    try {
+      const fd = new FormData();
+      fd.append("size", size);
+      if (it.kind === "file") fd.append("image", await fitForUpload(await shrinkForUpload(it.file)));
+      else fd.append("imageLink", it.link);
+      const data = await enhanceCustomImage(fd);
+      // If the size was changed while this was running, do it again.
+      patch(it.id, (cur) => (cur.size === size ? { status: "ready", enhanced: data } : { status: "waiting", enhanced: null }));
+      setPaused(false);
+    } catch (err) {
+      if (err.response?.status === 429) {
+        pausedUntil.current = Date.now() + BUSY_PAUSE_MS;
+        setPaused(true);
+        patch(it.id, { status: "waiting" });
+      } else {
+        patch(it.id, {
+          status: "error",
+          error: err.response?.data?.message || "Couldn't enhance this one - try again or remove it.",
+        });
+      }
+    } finally {
+      inflight.current.delete(it.id);
+      setWake((w) => w + 1);
     }
   }
 
-  function validate() {
-    const next = {};
-    if (mode === "upload" && !file) next.image = "Choose an image to upload.";
-    if (mode === "link" && !imageLink.trim()) next.image = "Paste a link to your image or Pinterest pin.";
-    if (!next.image && enhancing) next.image = "Hold on - we're still enhancing your image.";
-    if (!next.image && !enhanced) next.image = enhanceError || "We couldn't enhance that image - try another.";
-    setErrors(next);
-    return Object.keys(next).length === 0;
+  function newItem(fields) {
+    return { id: `cp${++customSeq}`, size: batchSize, sizeLocked: false, status: "waiting", enhanced: null, error: null, ...fields };
   }
 
-  // Adds the already-enhanced poster to the cart (opens the cart drawer), then
-  // clears the form so another custom poster can be added. Checkout collects
-  // the delivery details, so pack deals and the UPI QR work as for any poster.
-  function handleAddToCart(e) {
-    e.preventDefault();
-    if (!validate()) return;
-    const add = (item, size) => flyToCart({ from: e.nativeEvent?.submitter, image: item.image, onArrive: () => addToCart(item, 1, size) });
-    add(
-      {
-        id: enhanced.publicId,
-        name: `Custom Poster (${selectedSize.label})`,
-        image: enhanced.url,
-        category: "customizable-posters",
-        custom: {
-          imagePublicId: enhanced.publicId,
-          width: enhanced.width,
-          height: enhanced.height,
-          notes: notes.trim().slice(0, 500),
-          // Kept only for small images the AI couldn't do right away, so
-          // the admin can make a sharper print file later.
-          ...(enhanced.sourceUrl ? { sourceImage: enhanced.sourceUrl } : {}),
-        },
-      },
-      selectedSize
+  function addFiles(list) {
+    const all = Array.from(list || []);
+    const files = all.filter((f) => (f.type || "").startsWith("image/"));
+    const skipped = all.length - files.length;
+    if (files.length) {
+      setItems((prev) => [...prev, ...files.map((file) => newItem({ kind: "file", file, name: file.name, preview: URL.createObjectURL(file) }))]);
+    }
+    setMessage(
+      skipped
+        ? files.length
+          ? `Skipped ${skipped} file${skipped === 1 ? "" : "s"} that ${skipped === 1 ? "isn't an image" : "aren't images"}.`
+          : "Those weren't images - choose JPG, PNG or WEBP files."
+        : null
     );
-    setFile(null);
-    setFilePreview(null);
-    setImageLink("");
-    setEnhanced(null);
-    setNotes("");
-    setErrors({});
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
+  function addLinks() {
+    const { links, bad } = linksIn(linkText);
+    if (!links.length) {
+      setMessage(bad ? "Those don't look like image links - paste one link per line." : "Paste at least one link.");
+      return;
+    }
+    setItems((prev) => [...prev, ...links.map((link) => newItem({ kind: "link", link, name: link, preview: isPinterestLink(link) ? null : link }))]);
+    setLinkText("");
+    setMessage(bad ? `Added ${links.length}. Skipped ${bad} line${bad === 1 ? "" : "s"} that ${bad === 1 ? "isn't a link" : "aren't links"}.` : null);
+  }
+
+  // A new size for the batch re-enhances every poster that hasn't been given
+  // its own size.
+  function changeBatchSize(slug) {
+    setBatchSize(slug);
+    setItems((prev) =>
+      prev.map((it) =>
+        it.sizeLocked || it.size === slug
+          ? it
+          : { ...it, size: slug, status: it.status === "enhancing" ? "enhancing" : "waiting", enhanced: null, error: null }
+      )
+    );
+  }
+
+  function changeItemSize(id, slug) {
+    patch(id, (cur) =>
+      cur.size === slug
+        ? {}
+        : { size: slug, sizeLocked: slug !== batchSize, status: cur.status === "enhancing" ? "enhancing" : "waiting", enhanced: null, error: null }
+    );
+  }
+
+  function removeItem(id) {
+    setItems((prev) => {
+      const it = prev.find((i) => i.id === id);
+      if (it?.kind === "file" && it.preview) URL.revokeObjectURL(it.preview);
+      return prev.filter((i) => i.id !== id);
+    });
+  }
+
+  function clearAll() {
+    for (const it of items) if (it.kind === "file" && it.preview) URL.revokeObjectURL(it.preview);
+    setItems([]);
+    setMessage(null);
+  }
+
+  const ready = items.filter((i) => i.status === "ready");
+  const working = items.filter((i) => i.status === "waiting" || i.status === "enhancing").length;
+  const failed = items.filter((i) => i.status === "error").length;
+  const total = items.reduce((sum, i) => sum + sizeOf(i.size).price, 0);
+
+  // Adds every print-ready poster to the cart in one go (opens the cart
+  // drawer); posters still enhancing stay here and can be added after.
+  // Checkout collects the delivery details, so pack deals and the UPI QR
+  // work as for any poster.
+  function handleAddToCart(e) {
+    if (!ready.length) {
+      setMessage(working ? "Hold on - your posters are still being enhanced." : "Add at least one image first.");
+      return;
+    }
+    const note = notes.trim().slice(0, 500);
+    const entries = ready.map((it) => {
+      const size = sizeOf(it.size);
+      const en = it.enhanced;
+      return {
+        product: {
+          id: en.publicId,
+          name: `Custom Poster (${size.label})`,
+          image: en.url,
+          category: "customizable-posters",
+          custom: {
+            imagePublicId: en.publicId,
+            width: en.width,
+            height: en.height,
+            notes: note,
+            // Kept only for small images the AI couldn't do right away, so
+            // the admin can make a sharper print file later.
+            ...(en.sourceUrl ? { sourceImage: en.sourceUrl } : {}),
+          },
+        },
+        size,
+      };
+    });
+    const ids = new Set(ready.map((i) => i.id));
+    flyToCart({ from: e.currentTarget, image: entries[0].product.image, onArrive: () => addManyToCart(entries) });
+    for (const it of ready) if (it.kind === "file" && it.preview) URL.revokeObjectURL(it.preview);
+    setItems((prev) => prev.filter((i) => !ids.has(i.id)));
+    if (ready.length === items.length) setNotes("");
+    setMessage(null);
+  }
+
+  const tab = (active) =>
+    `flex-1 border px-4 py-2.5 text-sm transition-colors ${
+      active ? "border-[var(--xp-accent)] bg-[var(--xp-accent)] text-[#0c0b09]" : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)]"
+    }`;
+
   return (
-    <div className="mx-auto max-w-4xl px-5 py-14">
+    <div className="mx-auto max-w-5xl px-5 py-14">
       <h1 className="font-display text-4xl sm:text-5xl">Customizable Posters</h1>
-      <p className="mt-3 max-w-lg text-white/65">
-        Upload your own image or paste a link to one (Pinterest pins work too), pick a size, and we'll print it — same rates as every other poster on XPOSTERS.
+      <p className="mt-3 max-w-xl text-white/65">
+        Upload one image or a whole batch, or paste links (Pinterest pins work too). Pick a size and we'll print them — same rates as every other poster on XPOSTERS.
       </p>
 
-      <div className="mt-10 grid gap-10 md:grid-cols-[1fr_1.2fr]">
+      <div className="mt-10 grid gap-8 md:grid-cols-[1.2fr_1fr]">
+        {/* Add images */}
         <div>
-          <div className="poster-frame relative flex aspect-[3/4] items-center justify-center overflow-hidden">
-            {enhanced ? (
-              <img
-                src={enhanced.url}
-                alt="Your enhanced poster preview"
-                className={`h-full w-full object-contain ${previewLoaded ? "loaded" : ""}`}
-                onLoad={() => setPreviewLoaded(true)}
-              />
-            ) : mode === "upload" && filePreview ? (
-              <img
-                src={filePreview}
-                alt="Your poster preview"
-                className={`h-full w-full object-contain ${previewLoaded ? "loaded" : ""}`}
-                onLoad={() => setPreviewLoaded(true)}
-              />
-            ) : mode === "link" && isPinterestLink(cleanLink(imageLink)) ? (
-              <span className="poster-fallback px-6 text-center">Getting the full-size image from Pinterest…</span>
-            ) : mode === "link" && imageLink.trim() ? (
-              <img
-                src={cleanLink(imageLink)}
-                alt="Your poster preview"
-                className={`h-full w-full object-contain ${previewLoaded ? "loaded" : ""}`}
-                onLoad={() => setPreviewLoaded(true)}
-                onError={(e) => {
-                  e.currentTarget.style.display = "none";
-                }}
-              />
-            ) : (
-              <span className="poster-fallback">Your poster will appear here</span>
-            )}
-            {enhancing && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/70 text-center">
-                <span className="h-8 w-8 animate-spin rounded-full border-2 border-[var(--xp-accent)] border-t-transparent" />
-                <p className="px-6 text-sm text-[var(--xp-accent-bright)]">
-                  {mode === "link" && isPinterestLink(cleanLink(imageLink)) ? "Fetching from Pinterest and enhancing" : "Enhancing"} to print quality for {selectedSize.label}…
-                </p>
-              </div>
-            )}
+          <div className="flex gap-2">
+            <button type="button" onClick={() => setMode("upload")} className={tab(mode === "upload")}>
+              Upload files
+            </button>
+            <button type="button" onClick={() => setMode("link")} className={tab(mode === "link")}>
+              Paste links / Pinterest
+            </button>
           </div>
-          {enhanced && !enhancing && (
-            <p className="mt-3 border border-[var(--xp-accent-dim)] bg-[var(--xp-accent)]/10 px-3 py-2 text-xs text-[var(--xp-accent-bright)]">
-              ✓ Print-ready {selectedSize.label} · {enhanced.width}×{enhanced.height}px at {enhanced.dpi} DPI
-              {enhanced.upscaled
-                ? ` (${enhanced.ai ? "AI-enhanced" : "enhanced"} from ${enhanced.originalWidth}×${enhanced.originalHeight}px)`
-                : " (already high quality)"}
-            </p>
-          )}
-          {enhanceError && !enhancing && <p role="alert" className="form-error mt-3">{enhanceError}</p>}
-        </div>
 
-        <form onSubmit={handleAddToCart} noValidate className="space-y-6">
-          <div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => handleModeChange("upload")}
-                className={`flex-1 border px-4 py-2.5 text-sm transition-colors ${
-                  mode === "upload"
-                    ? "border-[var(--xp-accent)] bg-[var(--xp-accent)] text-[#0c0b09]"
-                    : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)]"
-                }`}
-              >
-                Upload a file
-              </button>
-              <button
-                type="button"
-                onClick={() => handleModeChange("link")}
-                className={`flex-1 border px-4 py-2.5 text-sm transition-colors ${
-                  mode === "link"
-                    ? "border-[var(--xp-accent)] bg-[var(--xp-accent)] text-[#0c0b09]"
-                    : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)]"
-                }`}
-              >
-                Paste a link / Pinterest
-              </button>
-            </div>
-
-            {mode === "upload" ? (
+          {mode === "upload" ? (
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                addFiles(e.dataTransfer.files);
+              }}
+              className={`mt-3 flex cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-4 py-8 text-center text-sm transition-colors ${
+                dragOver ? "border-[var(--xp-accent)] bg-[var(--xp-accent)]/10" : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)]"
+              }`}
+            >
+              <span className="text-[var(--xp-accent-bright)]">Drop images here or tap to choose</span>
+              <span className="text-xs text-white/55">Pick one or as many as you like - JPG, PNG or WEBP</span>
               <input
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
-                onChange={handleFileChange}
-                className="mt-3 w-full border border-[var(--xp-border-strong)] bg-transparent px-3 py-2.5 text-sm outline-none file:mr-3 file:border-0 file:bg-[var(--xp-accent)] file:px-3 file:py-1.5 file:text-xs file:text-[#0c0b09]"
+                multiple
+                className="sr-only"
+                onChange={(e) => addFiles(e.target.files)}
               />
-            ) : (
-              <input
-                type="text"
-                inputMode="url"
-                autoComplete="off"
-                placeholder="Image link or Pinterest pin (pin.it/…)"
-                value={imageLink}
-                onChange={(e) => {
-                  setPreviewLoaded(false);
-                  setImageLink(e.target.value);
-                }}
-                className="mt-3 w-full border border-[var(--xp-border-strong)] bg-transparent px-3 py-2.5 text-sm outline-none focus:border-[var(--xp-accent)]"
+            </label>
+          ) : (
+            <div className="mt-3">
+              <textarea
+                rows={4}
+                value={linkText}
+                onChange={(e) => setLinkText(e.target.value)}
+                placeholder={"One link per line, e.g.\nhttps://pin.it/abc123\nhttps://example.com/photo.jpg"}
+                className="w-full resize-y border border-[var(--xp-border-strong)] bg-transparent px-3 py-2.5 text-sm outline-none focus:border-[var(--xp-accent)]"
               />
-            )}
-            {errors.image && <p role="alert" className="form-error">{errors.image}</p>}
-            {mode === "link" && (
-              <p className="mt-2 text-xs text-white/60">
-                <span className="text-[var(--xp-accent-bright)]">Pinterest:</span> open the pin, tap Share → Copy link, and paste it here - we fetch the full-size original, not the small preview.
-              </p>
-            )}
-            <p className="mt-2 text-xs text-white/60">
-              Any quality works - even small or blurry images are AI-enhanced to sharp, print-ready quality for the size you pick below.
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-white/60">
+                  <span className="text-[var(--xp-accent-bright)]">Pinterest:</span> open the pin → Share → Copy link. We fetch the full-size original.
+                </p>
+                <button type="button" onClick={addLinks} className="btn-outline px-4 py-2 text-xs">
+                  Add links
+                </button>
+              </div>
+            </div>
+          )}
+          {message && (
+            <p role="alert" className="form-error mt-2">
+              {message}
             </p>
-          </div>
+          )}
+          <p className="mt-2 text-xs text-white/60">
+            Any quality works - even small or blurry images are AI-enhanced to sharp, print-ready quality for the size you pick.
+          </p>
+        </div>
 
+        {/* Size for the batch + notes */}
+        <div className="space-y-6">
           <div>
-            <p className="mb-2 text-xs text-white/60">Size</p>
+            <p className="mb-2 text-xs text-white/60">Size for all posters</p>
             <div className="flex flex-wrap gap-2">
               {SIZES.map((s) => (
                 <button
                   key={s.slug}
                   type="button"
-                  onClick={() => setSelectedSize(s)}
+                  onClick={() => changeBatchSize(s.slug)}
                   className={`border px-3 py-2 text-xs transition-colors ${
-                    selectedSize.slug === s.slug
+                    batchSize === s.slug
                       ? "border-[var(--xp-accent)] bg-[var(--xp-accent)] text-[#0c0b09]"
                       : "border-[var(--xp-border-strong)] hover:border-[var(--xp-accent)] hover:text-[var(--xp-accent-bright)]"
                   }`}
@@ -470,6 +536,7 @@ function CustomPosterForm() {
                 </button>
               ))}
             </div>
+            <p className="mt-2 text-xs text-white/50">You can change the size of any single poster below.</p>
           </div>
 
           <div>
@@ -485,20 +552,108 @@ function CustomPosterForm() {
               className="w-full resize-none border border-[var(--xp-border-strong)] bg-transparent px-3 py-2.5 text-sm outline-none focus:border-[var(--xp-accent)]"
             />
           </div>
+        </div>
+      </div>
 
-          <div className="flex items-center justify-between border-t border-[var(--xp-border)] pt-5">
-            <span className="text-sm text-white/60">
-              Total: <span className="text-white">₹{selectedSize.price}</span>
-            </span>
-            <button
-              type="submit"
-              disabled={enhancing}
-              className="btn-primary px-8 py-3.5 text-sm font-medium"
-            >
-              {enhancing ? "Enhancing…" : "Add to cart"}
+      {/* The batch */}
+      {items.length === 0 ? (
+        <div className="poster-frame mt-10 flex aspect-[3/1] items-center justify-center sm:aspect-[5/1]">
+          <span className="poster-fallback px-6 text-center">Your posters will appear here</span>
+        </div>
+      ) : (
+        <>
+          <div className="mt-10 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-white/70">
+              {items.length} {items.length === 1 ? "poster" : "posters"}
+              {working > 0 && <span className="text-[var(--xp-accent-bright)]"> · enhancing {working}…</span>}
+              {failed > 0 && <span className="text-amber-300"> · {failed} couldn't be enhanced</span>}
+            </p>
+            <button type="button" onClick={clearAll} className="text-xs text-white/60 underline-offset-2 hover:text-white hover:underline">
+              Remove all
             </button>
           </div>
-        </form>
+          {paused && (
+            <p className="mt-2 text-xs text-amber-300">Lots of images at once - pausing for a minute so the enhancer can catch up. It carries on by itself.</p>
+          )}
+
+          <ul className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+            {items.map((it) => {
+              const size = sizeOf(it.size);
+              const src = it.enhanced?.url || it.preview;
+              return (
+                <li key={it.id} className="border border-[var(--xp-border)] p-2">
+                  <div className="poster-frame relative flex aspect-[3/4] items-center justify-center overflow-hidden">
+                    {src ? (
+                      <FadeImg key={src} src={src} alt={it.status === "ready" ? "Your enhanced poster" : "Your image"} />
+                    ) : (
+                      <span className="poster-fallback px-3 text-center text-xs">Getting the full-size image…</span>
+                    )}
+                    {(it.status === "waiting" || it.status === "enhancing") && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/65 px-3 text-center">
+                        {it.status === "enhancing" ? (
+                          <>
+                            <span className="h-6 w-6 animate-spin rounded-full border-2 border-[var(--xp-accent)] border-t-transparent" />
+                            <span className="text-xs text-[var(--xp-accent-bright)]">Enhancing to {size.label}…</span>
+                          </>
+                        ) : (
+                          <span className="text-xs text-white/70">Waiting…</span>
+                        )}
+                      </div>
+                    )}
+                    {it.status === "error" && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 px-3 text-center">
+                        <span className="text-xs text-amber-300">{it.error}</span>
+                        <button type="button" onClick={() => patch(it.id, { status: "waiting", error: null })} className="btn-outline px-3 py-1.5 text-xs">
+                          Try again
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeItem(it.id)}
+                      aria-label="Remove this poster"
+                      className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-sm text-white/85 hover:bg-black hover:text-white"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <select
+                      value={it.size}
+                      onChange={(e) => changeItemSize(it.id, e.target.value)}
+                      aria-label="Size for this poster"
+                      className="border border-[var(--xp-border-strong)] bg-transparent px-2 py-1.5 text-xs outline-none focus:border-[var(--xp-accent)]"
+                    >
+                      {SIZES.map((s) => (
+                        <option key={s.slug} value={s.slug} className="bg-[#0c0b09]">
+                          {s.label} · ₹{s.price}
+                        </option>
+                      ))}
+                    </select>
+                    {it.status === "ready" && <span className="text-xs text-[var(--xp-accent-bright)]">✓ Ready</span>}
+                  </div>
+                  {it.status === "ready" && (
+                    <p className="mt-1 text-[11px] leading-snug text-white/50">
+                      {it.enhanced.width}×{it.enhanced.height}px · {it.enhanced.dpi} DPI
+                      {it.enhanced.upscaled ? ` · ${it.enhanced.ai ? "AI-enhanced" : "enhanced"}` : " · already sharp"}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+
+      <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-[var(--xp-border)] pt-5">
+        <span className="text-sm text-white/60">
+          Total: <span className="text-white">₹{total}</span>
+          {items.length > 1 && <span className="text-white/45"> · pack deals apply in the cart</span>}
+        </span>
+        <button type="button" onClick={handleAddToCart} disabled={!ready.length} className="btn-primary px-8 py-3.5 text-sm font-medium disabled:opacity-50">
+          {ready.length > 1 ? `Add ${ready.length} posters to cart` : "Add to cart"}
+          {working > 0 && ready.length > 0 ? ` (${working} still enhancing)` : ""}
+        </button>
       </div>
     </div>
   );
