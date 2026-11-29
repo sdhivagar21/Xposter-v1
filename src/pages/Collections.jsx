@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { CATEGORIES } from "../data/categories.js";
+import { CATEGORIES, collectionsSeo } from "../data/categories.js";
+import { Seo } from "../components/ScrollToTop.jsx";
 import { fetchCollectionsSummary } from "../api/products.js";
 import PosterImage from "../components/PosterImage.jsx";
 import LoadingScreen from "../components/LoadingScreen.jsx";
@@ -31,6 +32,7 @@ export default function Collections() {
 
   return (
     <div className="mx-auto max-w-6xl px-5 py-14">
+      <Seo {...collectionsSeo()} />
       <h1 className="font-display text-4xl sm:text-5xl">Collections</h1>
       <p className="mt-3 max-w-md text-white/65">Pick a world and start filling your walls — or upload your own.</p>
 

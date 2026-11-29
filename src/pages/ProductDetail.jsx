@@ -3,7 +3,8 @@ import { useParams, Link, Navigate, useNavigate } from "react-router-dom";
 import { fetchProduct, fetchRelatedProducts, submitReview, averageRating } from "../api/products.js";
 import { useCart } from "../context/CartContext.jsx";
 import { useWishlist } from "../context/WishlistContext.jsx";
-import { SIZES, PACK_DEALS, BULK_DISCOUNT, getCategoryName, getSizeBySlug } from "../data/categories.js";
+import { SIZES, PACK_DEALS, BULK_DISCOUNT, getCategoryName, getSizeBySlug, isWidePoster, productSeo } from "../data/categories.js";
+import { Seo } from "../components/ScrollToTop.jsx";
 import PosterImage from "../components/PosterImage.jsx";
 import ProductCard from "../components/ProductCard.jsx";
 import StarRating from "../components/StarRating.jsx";
@@ -123,6 +124,7 @@ export default function ProductDetail() {
   const avgRating = averageRating(product);
   const wishlisted = isWishlisted(product.id);
   const reviewCount = product.reviews.length;
+  const wide = isWidePoster(product);
 
   function handleAddToCart(e) {
     const size = selectedSize;
@@ -162,6 +164,7 @@ export default function ProductDetail() {
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-32 pt-4 sm:px-5 md:pb-16 md:pt-8">
+      <Seo {...productSeo(product)} />
       <nav className="mb-4 flex items-center gap-2 text-xs text-white/50" aria-label="Breadcrumb">
         <Link to="/" className="transition-colors hover:text-white">
           Home
@@ -184,13 +187,17 @@ export default function ProductDetail() {
         </header>
 
         <div className="md:sticky md:top-24 md:col-start-1 md:row-span-2 md:row-start-1 md:self-start">
-          <div className="relative mx-auto w-[min(100%,38svh)] min-w-[240px] md:w-full md:max-w-[460px]">
+          <div className={`relative mx-auto ${wide ? "w-full md:max-w-[560px]" : "w-[min(100%,38svh)] min-w-[240px] md:w-full md:max-w-[460px]"}`}>
             <div
               className="pointer-events-none absolute -inset-8 bg-[radial-gradient(circle,rgba(201,162,76,0.22)_0%,transparent_65%)]"
               aria-hidden="true"
             />
             <div className="relative shadow-[0_30px_60px_-24px_rgba(0,0,0,0.95)]">
-              <PosterImage src={product.image} alt={product.name} aspect="aspect-[3/4]" width={800} priority />
+              {wide ? (
+                <PosterImage src={product.image} alt={product.name} aspect="aspect-[16/10]" fit="contain" width={1100} priority />
+              ) : (
+                <PosterImage src={product.image} alt={product.name} aspect="aspect-[3/4]" width={800} priority />
+              )}
             </div>
             <span className="deal-shine absolute -left-2 top-4 bg-[var(--xp-accent)] px-3 py-1.5 text-[11px] font-bold uppercase tracking-[0.12em] text-[#0c0b09] shadow-[0_6px_18px_rgba(0,0,0,0.5)]">
               Buy 2 Get 1 Free
@@ -409,7 +416,7 @@ export default function ProductDetail() {
         aria-hidden={!barVisible}
       >
         <div className="flex items-center gap-2">
-          <PosterImage src={product.image} alt="" aspect="aspect-[3/4]" className="w-9 shrink-0" width={90} />
+          <PosterImage src={product.image} alt="" aspect={wide ? "aspect-[16/10]" : "aspect-[3/4]"} fit={wide ? "contain" : "cover"} className={wide ? "w-14 shrink-0" : "w-9 shrink-0"} width={wide ? 140 : 90} />
           <div className="flex shrink-0 border border-[var(--xp-border-strong)]" role="radiogroup" aria-label="Poster size">
             {SIZES.map((s) => {
               const active = selectedSize.slug === s.slug;

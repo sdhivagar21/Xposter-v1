@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react";
 
 const WishlistContext = createContext(null);
 const STORAGE_KEY = "xposters_wishlist";
@@ -12,12 +12,21 @@ function loadWishlist() {
   }
 }
 
+// Shown empty while React takes over the prerendered homepage (built with an
+// empty wishlist), then the saved one - same as the cart (CartContext.jsx).
+const noSubscribe = () => () => {};
+const inBrowser = () => true;
+const inPrerender = () => false;
+const NONE = [];
+
 export function WishlistProvider({ children }) {
-  const [ids, setIds] = useState(loadWishlist);
+  const [saved, setIds] = useState(loadWishlist);
+  const hydrated = useSyncExternalStore(noSubscribe, inBrowser, inPrerender);
+  const ids = hydrated ? saved : NONE;
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(ids));
-  }, [ids]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+  }, [saved]);
 
   function toggleWishlist(productId) {
     setIds((prev) =>

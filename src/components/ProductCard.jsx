@@ -1,15 +1,30 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import PosterImage from "./PosterImage.jsx";
-import { SIZES } from "../data/categories.js";
+import { SIZES, isWidePoster } from "../data/categories.js";
 
-export default function ProductCard({ product, className = "" }) {
+// `fill`: the card takes the width of its grid cell instead of a fixed width.
+export default function ProductCard({ product, className = "", fill = false }) {
+  const wide = isWidePoster(product);
+  const width = fill ? "w-full" : wide ? "w-72 sm:w-80" : "w-40 sm:w-48";
   return (
     <Link
       to={`/product/${product.id}`}
-      className={`group block w-40 shrink-0 sm:w-48 ${className}`}
+      className={`group block shrink-0 ${width} ${className}`}
     >
-      <PosterImage src={product.image} alt={product.name} width={380} widths={[240, 320, 380]} sizes="(min-width: 640px) 192px, 160px" />
+      {wide ? (
+        <PosterImage
+          src={product.image}
+          alt={product.name}
+          aspect="aspect-[16/10]"
+          fit="contain"
+          width={640}
+          widths={[480, 640, 800]}
+          sizes={fill ? "(min-width: 1024px) 360px, (min-width: 640px) 50vw, 100vw" : "(min-width: 640px) 320px, 288px"}
+        />
+      ) : (
+        <PosterImage src={product.image} alt={product.name} width={380} widths={[240, 320, 380]} sizes="(min-width: 640px) 192px, 160px" />
+      )}
       <div className="mt-3 space-y-0.5">
         <p className="truncate text-sm font-medium text-[var(--xp-white)]">{product.name}</p>
         <p className="text-sm text-[var(--xp-accent)]/80">From ₹{SIZES[0].price}</p>
@@ -57,12 +72,20 @@ export function ProductGrid({ products, listKey }) {
     return () => io.disconnect();
   }, [shown, total]);
 
+  // A page of only split posters (their collection) gets a landscape grid; in
+  // a mixed list (search) a split poster spans two columns.
+  const allWide = total > 0 && products.every(isWidePoster);
+
   return (
     <>
-      <div className="mt-10 grid grid-cols-2 gap-x-4 gap-y-8 sm:grid-cols-3 md:grid-cols-4">
-        {products.slice(0, shown).map((product) => (
-          <ProductCard key={product.id} product={product} className="cv-card w-full" />
-        ))}
+      <div className={`mt-10 grid gap-x-4 gap-y-8 ${allWide ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3" : "grid-flow-row-dense grid-cols-2 sm:grid-cols-3 md:grid-cols-4"}`}>
+        {products.slice(0, shown).map((product) =>
+          isWidePoster(product) ? (
+            <ProductCard key={product.id} product={product} fill className={`cv-card ${allWide ? "" : "col-span-2"}`} />
+          ) : (
+            <ProductCard key={product.id} product={product} className="cv-card w-full" />
+          )
+        )}
       </div>
       {shown < total && <div ref={sentinel} className="h-px" aria-hidden="true" />}
     </>

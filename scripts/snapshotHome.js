@@ -4,7 +4,16 @@
 // API (which can be slow right after the backend wakes up). The page still
 // refreshes from the live API right after loading, so this is only ever the
 // first frame. If the API can't be reached, the previous snapshot stays.
-import { writeFileSync, existsSync, mkdirSync, readFileSync } from "fs";
+//
+// It also saves the whole catalog (every poster's id, name, collection and
+// image) to node_modules/.cache/xposters/catalog.json. After the build,
+// scripts/prerender.js uses it to write sitemap.xml and a page per
+// collection/poster with its own title, description and preview image, so
+// Google and link previews see the right details without running any JS.
+// That file isn't committed; without it the build still works (the
+// committed public/sitemap.xml is used and pages fill in their details in the
+// browser).
+import { writeFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
 
@@ -48,4 +57,22 @@ try {
   console.log("homeSnapshot.json updated");
 } catch (err) {
   console.warn("homeSnapshot: keeping previous snapshot (" + err.message + ")");
+}
+
+const CATALOG = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "node_modules", ".cache", "xposters", "catalog.json");
+try {
+  const all = [];
+  for (let page = 1, pages = 1; page <= pages && page <= 200; page++) {
+    const data = await get(`${API}/products?page=${page}&limit=60`);
+    all.push(...data.products);
+    pages = data.totalPages || 1;
+  }
+  const products = unique(all).map(slim);
+  if (!products.length) throw new Error("no products");
+  mkdirSync(path.dirname(CATALOG), { recursive: true });
+  writeFileSync(CATALOG, JSON.stringify({ savedAt: new Date().toISOString(), products }));
+  console.log(`catalog.json saved (${products.length} posters)`);
+} catch (err) {
+  rmSync(CATALOG, { force: true });
+  console.warn("catalog: not saved, poster pages won't be prerendered (" + err.message + ")");
 }

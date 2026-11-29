@@ -2,3 +2,8 @@ User-agent: *
 Allow: /
 Disallow: /admin
 Disallow: /checkout
+Disallow: /order-success
+Disallow: /wishlist
+Disallow: /search
+
+Sitemap: https://www.xposter.in/sitemap.xml

@@ -1,3 +1,5 @@
+import { uprightImage } from "../utils/cloudinaryUrl.js";
+
 export const CATEGORIES = [
   { slug: "tamil-movies", name: "Tamil Movies" },
   { slug: "english-movies", name: "English Movies" },
@@ -24,6 +26,10 @@ export const CATEGORY_TITLES = {
   "split-posters": "Split & Stack",
   "customizable-posters": "Your Photo, Our Print",
 };
+
+// Split posters are one wide picture cut into panels on the wall, so they're
+// shown as landscape cards with the whole image instead of a tall middle crop.
+export const isWidePoster = (product) => product?.category === "split-posters";
 
 export function getCategoryName(slug) {
   return CATEGORIES.find((c) => c.slug === slug)?.name ?? slug;
@@ -177,5 +183,173 @@ export function computeCartTotals(rawItems) {
     otherQty,
     total: subtotal - saving,
     itemsToNextDiscount: Math.max(0, BULK_DISCOUNT.minQty - otherQty),
+  };
+}
+
+// --- Search engines and link previews -------------------------------------
+// Titles, descriptions and structured data (JSON-LD) for every page. Used in
+// the browser (useSeo in components/ScrollToTop.jsx) and at build time
+// (scripts/prerender.js writes them into each collection/poster page's HTML),
+// so Google and WhatsApp/Instagram link previews read the same text.
+export const SITE_URL = "https://www.xposter.in";
+export const SITE_NAME = "XPOSTERS";
+export const OG_IMAGE = `${SITE_URL}/og-image.jpg`;
+export const DEFAULT_TITLE = "XPOSTERS — Movie, Car & Sports Wall Posters from ₹60";
+export const DEFAULT_DESCRIPTION =
+  "Wall posters from ₹60 in A5, A4 & A3: Tamil & English movies, cars, Marvel & DC, sports, split posters and your own photo. Buy 2 Get 1 Free · 59-min delivery in Chennai.";
+const PERKS = "A5, A4 & A3 from ₹60. Buy 2 Get 1 Free · 59-min delivery in Chennai · free delivery across Tamil Nadu.";
+
+// Per collection: the name people search for, and one line about it.
+const CATEGORY_SEO = {
+  "tamil-movies": ["Tamil Movie Posters", "Kollywood posters — Vijay, Rajinikanth, Ajith, Suriya and more"],
+  "english-movies": ["English Movie Posters", "Hollywood movie and series posters"],
+  "cars-bikes": ["Car & Bike Posters", "Supercar, sports car and superbike posters"],
+  "marvel-dc": ["Marvel & DC Posters", "Superhero posters from Marvel and DC"],
+  anime: ["Anime Posters", "Anime posters for your room"],
+  cartoon: ["Cartoon Posters", "Cartoon posters for every age"],
+  motivational: ["Motivational Posters", "Motivational and quote posters for your room, desk or gym"],
+  sports: ["Sports Posters", "Cricket, football and F1 posters"],
+  "split-posters": ["Split Posters", "Split wall posters — one big picture printed across panels"],
+  "customizable-posters": ["Custom Photo Posters", "Upload your photo or a Pinterest link and we print it at 300 DPI"],
+};
+
+export const absoluteUrl = (path = "/") => `${SITE_URL}${path === "/" ? "/" : path.replace(/\/$/, "")}`;
+
+// A poster's preview image for link previews and Google: upright, JPEG, 1200px.
+export function shareImage(url) {
+  const upright = uprightImage(url);
+  if (!upright || !upright.includes("/upload/")) return OG_IMAGE;
+  const [head, tail] = upright.split("/upload/");
+  const turn = tail.match(/^a_-?\d+\//)?.[0] || "";
+  return `${head}/upload/${turn}f_jpg,q_80,w_1200/${tail.slice(turn.length)}`;
+}
+
+function clip(text, max = 190) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max - 1).replace(/[\s,.;:–—-]+\S*$/, "")}…`;
+}
+
+const breadcrumbs = (items) => ({
+  "@type": "BreadcrumbList",
+  itemListElement: items.map(([name, path], i) => ({ "@type": "ListItem", position: i + 1, name, item: absoluteUrl(path) })),
+});
+
+export function homeSeo() {
+  return { title: DEFAULT_TITLE, description: DEFAULT_DESCRIPTION, path: "/" };
+}
+
+export function collectionsSeo() {
+  return {
+    title: "All Poster Collections — Movies, Cars & Sports | XPOSTERS",
+    description: clip(`Every XPOSTERS collection: movies, cars & bikes, Marvel & DC, sports, motivational, split and custom photo posters. ${PERKS}`),
+    path: "/collections",
+    jsonLd: {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "CollectionPage",
+          name: "All poster collections",
+          url: absoluteUrl("/collections"),
+          hasPart: CATEGORIES.map((c) => ({ "@type": "CollectionPage", name: CATEGORY_SEO[c.slug]?.[0] || c.name, url: absoluteUrl(`/collections/${c.slug}`) })),
+        },
+        breadcrumbs([["Home", "/"], ["Collections", "/collections"]]),
+      ],
+    },
+  };
+}
+
+// `products`: the posters on the page (first few are listed for Google).
+export function categorySeo(slug, products = []) {
+  const name = getCategoryName(slug);
+  const [heading, line] = CATEGORY_SEO[slug] || [`${name} Posters`, `${name} posters`];
+  const path = `/collections/${slug}`;
+  const cover = products.find((p) => p.image)?.image;
+  return {
+    title: `${heading} — Buy Online from ₹60 | XPOSTERS`,
+    description: clip(`${line}. ${PERKS}`),
+    path,
+    image: cover ? shareImage(cover) : OG_IMAGE,
+    jsonLd: {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "CollectionPage",
+          name: heading,
+          description: line,
+          url: absoluteUrl(path),
+          ...(products.length
+            ? {
+                mainEntity: {
+                  "@type": "ItemList",
+                  numberOfItems: products.length,
+                  itemListElement: products.slice(0, 30).map((p, i) => ({ "@type": "ListItem", position: i + 1, url: absoluteUrl(`/product/${p.id}`), name: p.name })),
+                },
+              }
+            : {}),
+        },
+        breadcrumbs([["Home", "/"], ["Collections", "/collections"], [heading, path]]),
+      ],
+    },
+  };
+}
+
+// `product`: needs id, name, category, image; description and reviews are
+// used when present (the poster page has them, the build-time list doesn't).
+export function productSeo(product) {
+  const categoryName = getCategoryName(product.category);
+  const [heading] = CATEGORY_SEO[product.category] || [`${categoryName} Posters`];
+  const kind = /poster/i.test(product.name) ? product.name : `${product.name} Poster`;
+  const path = `/product/${product.id}`;
+  const image = shareImage(product.image);
+  const reviews = (product.reviews || []).filter((r) => r && Number(r.rating) > 0);
+  const avg = reviews.length ? reviews.reduce((s, r) => s + Number(r.rating), 0) / reviews.length : 0;
+  const description = clip(
+    product.description?.trim()
+      ? `${product.description.trim()} ${PERKS}`
+      : `${kind} from our ${heading} collection. ${PERKS}`
+  );
+  return {
+    title: `${product.name} — ${heading.replace(/s$/, "")} | XPOSTERS`,
+    description,
+    path,
+    image,
+    type: "product",
+    jsonLd: {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Product",
+          name: kind,
+          image: [image],
+          description,
+          sku: String(product.id),
+          category: categoryName,
+          brand: { "@type": "Brand", name: SITE_NAME },
+          url: absoluteUrl(path),
+          offers: SIZES.map((s) => ({
+            "@type": "Offer",
+            name: `${s.label} (${s.dimensions})`,
+            price: s.price,
+            priceCurrency: "INR",
+            availability: "https://schema.org/InStock",
+            itemCondition: "https://schema.org/NewCondition",
+            url: absoluteUrl(path),
+          })),
+          // Only real customer reviews, and only when there are some.
+          ...(reviews.length
+            ? {
+                aggregateRating: { "@type": "AggregateRating", ratingValue: Number(avg.toFixed(1)), reviewCount: reviews.length, bestRating: 5, worstRating: 1 },
+                review: reviews.slice(0, 5).map((r) => ({
+                  "@type": "Review",
+                  author: { "@type": "Person", name: r.name || "Customer" },
+                  reviewRating: { "@type": "Rating", ratingValue: Number(r.rating), bestRating: 5, worstRating: 1 },
+                  ...(r.comment ? { reviewBody: clip(r.comment, 500) } : {}),
+                })),
+              }
+            : {}),
+        },
+        breadcrumbs([["Home", "/"], [heading, `/collections/${product.category}`], [kind, path]]),
+      ],
+    },
   };
 }

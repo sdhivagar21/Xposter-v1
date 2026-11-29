@@ -10,7 +10,10 @@ import { optimizedImage } from "../utils/cloudinaryUrl.js";
 // `width` is the pixel width to actually request from Cloudinary (about 2x
 // the on-screen size covers retina screens). Keeps the site fast by never
 // shipping the full original upload for a small thumbnail.
-export default function PosterImage({ src, alt, className = "", aspect = "aspect-[2/3]", width = 480, priority = false, defer = false, widths, sizes }) {
+//
+// `fit="contain"` shows the whole picture (wide split posters) instead of
+// filling the frame and cropping the edges.
+export default function PosterImage({ src, alt, className = "", aspect = "aspect-[2/3]", width = 480, priority = false, defer = false, widths, sizes, fit = "cover" }) {
   const [broken, setBroken] = useState(false);
   // Priority (above-the-fold) posters skip the fade-in so they paint the moment
   // their bytes arrive instead of waiting on a state update + 0.4s transition.
@@ -50,7 +53,7 @@ export default function PosterImage({ src, alt, className = "", aspect = "aspect
           loading={priority ? "eager" : "lazy"}
           fetchPriority={priority ? "high" : undefined}
           decoding="async"
-          className={`h-full w-full object-cover transition-transform duration-500 group-hover:scale-105 ${loaded ? "loaded" : ""}`}
+          className={`h-full w-full ${fit === "contain" ? "object-contain" : "object-cover"} transition-transform duration-500 group-hover:scale-105 ${loaded ? "loaded" : ""}`}
           onLoad={() => setLoaded(true)}
           onError={() => setBroken(true)}
         />

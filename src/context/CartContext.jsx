@@ -1,5 +1,6 @@
-import { createContext, useContext, useEffect, useRef, useState, useMemo } from "react";
+import { createContext, useContext, useEffect, useRef, useState, useMemo, useSyncExternalStore } from "react";
 import { SIZES, computeCartTotals } from "../data/categories.js";
+import { uprightImage } from "../utils/cloudinaryUrl.js";
 
 const CartContext = createContext(null);
 const STORAGE_KEY = "xposters_cart";
@@ -13,7 +14,18 @@ function loadCart() {
   }
 }
 
+// The homepage's first paint is prerendered HTML, built with an empty cart.
+// While React takes that HTML over, the site is shown an empty cart too (the
+// server snapshot below), then the saved one straight after - otherwise the
+// cart badge wouldn't match and React would throw the page away and redraw it.
+const noSubscribe = () => () => {};
+const inBrowser = () => true;
+const inPrerender = () => false;
+const EMPTY_ITEMS = [];
+const EMPTY_TOTALS = computeCartTotals(EMPTY_ITEMS);
+
 export function CartProvider({ children }) {
+  const hydrated = useSyncExternalStore(noSubscribe, inBrowser, inPrerender);
   const [items, setItems] = useState(loadCart);
   const [isDrawerOpen, setDrawerOpen] = useState(false);
 
@@ -41,7 +53,7 @@ export function CartProvider({ children }) {
           key,
           id: product.id,
           name: product.name,
-          image: product.image,
+          image: uprightImage(product.image),
           category: product.category,
           size: chosenSize.slug,
           sizeLabel: chosenSize.label,
@@ -73,7 +85,7 @@ export function CartProvider({ children }) {
                 key,
                 id: product.id,
                 name: product.name,
-                image: product.image,
+                image: uprightImage(product.image),
                 category: product.category,
                 size: size.slug,
                 sizeLabel: size.label,
@@ -128,31 +140,32 @@ export function CartProvider({ children }) {
     prevDeal.current = { saving: totals.saving, unlocks, dealType: totals.dealType };
   }, [totals]);
 
+  const shown = hydrated ? totals : EMPTY_TOTALS;
   const value = {
-    items,
+    items: hydrated ? items : EMPTY_ITEMS,
     addToCart,
     addManyToCart,
     updateQty,
     removeFromCart,
     clearCart,
-    itemCount: totals.totalQty,
-    subtotal: totals.subtotal,
-    discountEligible: totals.discountEligible,
-    discountPercent: totals.discountPercent,
-    discountAmount: totals.discountAmount,
-    packDeals: totals.packDeals,
-    packDealAmount: totals.packDealAmount,
-    dealType: totals.dealType,
-    saving: totals.saving,
-    b2g1Amount: totals.b2g1Amount,
-    b2g1FreeCount: totals.b2g1FreeCount,
-    b2g1ToNext: totals.b2g1ToNext,
-    freeByKey: totals.freeByKey,
+    itemCount: shown.totalQty,
+    subtotal: shown.subtotal,
+    discountEligible: shown.discountEligible,
+    discountPercent: shown.discountPercent,
+    discountAmount: shown.discountAmount,
+    packDeals: shown.packDeals,
+    packDealAmount: shown.packDealAmount,
+    dealType: shown.dealType,
+    saving: shown.saving,
+    b2g1Amount: shown.b2g1Amount,
+    b2g1FreeCount: shown.b2g1FreeCount,
+    b2g1ToNext: shown.b2g1ToNext,
+    freeByKey: shown.freeByKey,
     celebration,
     clearCelebration: () => setCelebration(null),
-    otherQty: totals.otherQty,
-    total: totals.total,
-    itemsToNextDiscount: totals.itemsToNextDiscount,
+    otherQty: shown.otherQty,
+    total: shown.total,
+    itemsToNextDiscount: shown.itemsToNextDiscount,
     isDrawerOpen,
     setDrawerOpen,
   };

@@ -1,0 +1,14 @@
+{
+  "name": "XPOSTERS",
+  "short_name": "XPOSTERS",
+  "description": "Wall posters from ₹60 in A5, A4 & A3. Buy 2 Get 1 Free · 59-min delivery in Chennai.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0c0b09",
+  "theme_color": "#0c0b09",
+  "icons": [
+    { "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

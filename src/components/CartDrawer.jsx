@@ -70,6 +70,7 @@ export default function CartDrawer() {
                     src={item.image}
                     alt={item.name}
                     aspect="aspect-[2/3]"
+                    fit={item.category === "split-posters" ? "contain" : "cover"}
                     className="w-16"
                     width={150}
                   />

@@ -2,7 +2,7 @@ import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Routes, Route, Link, useLocation } from "react-router-dom";
 import Header from "./components/Header.jsx";
 import Footer from "./components/Footer.jsx";
-import ScrollToTop from "./components/ScrollToTop.jsx";
+import ScrollToTop, { Seo } from "./components/ScrollToTop.jsx";
 import LoadingScreen from "./components/LoadingScreen.jsx";
 import WhatsAppButton from "./components/WhatsAppButton.jsx";
 import Home from "./pages/Home.jsx";
@@ -214,7 +214,7 @@ export default function App() {
       <Suspense fallback={<LoadingScreen fullScreen />}>
         <Routes>
           {/* Admin section has its own layout - no customer header/footer/cart */}
-          <Route path="/admin/login" element={<AdminLogin />} />
+          <Route path="/admin/login" element={<><Seo title="Admin | XPOSTERS" noindex /><AdminLogin /></>} />
           <Route
             path="/admin"
             element={
@@ -244,12 +244,12 @@ export default function App() {
           <Route path="/" element={<CustomerShell><Home /></CustomerShell>} />
           <Route path="/collections" element={<CustomerShell><Collections /></CustomerShell>} />
           <Route path="/collections/:slug" element={<CustomerShell><CategoryPage /></CustomerShell>} />
-          <Route path="/search" element={<CustomerShell><SearchResults /></CustomerShell>} />
+          <Route path="/search" element={<CustomerShell><Seo title="Search posters | XPOSTERS" noindex /><SearchResults /></CustomerShell>} />
           <Route path="/product/:id" element={<CustomerShell><ProductDetail /></CustomerShell>} />
-          <Route path="/wishlist" element={<CustomerShell><Wishlist /></CustomerShell>} />
-          <Route path="/checkout" element={<CustomerShell><Checkout /></CustomerShell>} />
-          <Route path="/order-success" element={<CustomerShell><OrderSuccess /></CustomerShell>} />
-          <Route path="*" element={<CustomerShell><NotFound /></CustomerShell>} />
+          <Route path="/wishlist" element={<CustomerShell><Seo title="Your wishlist | XPOSTERS" noindex /><Wishlist /></CustomerShell>} />
+          <Route path="/checkout" element={<CustomerShell><Seo title="Checkout | XPOSTERS" noindex /><Checkout /></CustomerShell>} />
+          <Route path="/order-success" element={<CustomerShell><Seo title="Order placed | XPOSTERS" noindex /><OrderSuccess /></CustomerShell>} />
+          <Route path="*" element={<CustomerShell><Seo title="Page not found | XPOSTERS" noindex /><NotFound /></CustomerShell>} />
         </Routes>
       </Suspense>
     </>

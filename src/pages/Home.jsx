@@ -1,6 +1,7 @@
 import { Link, useLocation } from "react-router-dom";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { CATEGORIES, CATEGORY_TITLES, computeCartTotals, getSizeBySlug } from "../data/categories.js";
+import { CATEGORIES, CATEGORY_TITLES, computeCartTotals, getSizeBySlug, homeSeo } from "../data/categories.js";
+import { Seo } from "../components/ScrollToTop.jsx";
 import { fetchHomeSections, fetchFeaturedProducts, fetchProducts, shuffleSeed, shuffled } from "../api/products.js";
 import CategoryChip from "../components/CategoryChip.jsx";
 import ProductCard from "../components/ProductCard.jsx";
@@ -951,6 +952,9 @@ function HeroDeck({ onOpen }) {
   );
 }
 
+const noSubscribe = () => () => {};
+const noSeed = () => 0;
+
 export default function Home() {
   const [sections, setSections] = useState(snapshot.sections || {});
   const [rows, setRows] = useState(() => splitRows(snapshot.featured || []));
@@ -1016,15 +1020,18 @@ export default function Home() {
   const promoPosters = [...rows.rowA, ...rows.rowB].filter((p) => p.image).slice(0, 3);
 
   // Every row is a random pick from its whole collection, new each visit and
-  // the same while browsing (same seed as the collection pages).
-  const seed = useMemo(() => shuffleSeed(), []);
+  // the same while browsing (same seed as the collection pages). The
+  // prerendered HTML has no seed (0 = snapshot order) and the browser takes
+  // its seed right after hydrating, so the two never disagree.
+  const seed = useSyncExternalStore(noSubscribe, shuffleSeed, noSeed);
   const categoriesWithProducts = CATEGORIES.map((cat) => ({
     ...cat,
-    products: shuffled(sections[cat.slug] || [], seed),
+    products: seed ? shuffled(sections[cat.slug] || [], seed) : sections[cat.slug] || [],
   })).filter((cat) => cat.products.length > 0);
 
   return (
     <div>
+      <Seo {...homeSeo()} />
       {/* Hero: walls, not single posters */}
       <section className="relative overflow-hidden pb-10 pt-8 sm:pt-12">
         <div

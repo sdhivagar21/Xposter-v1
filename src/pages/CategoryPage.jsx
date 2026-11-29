@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import { getCategoryName, SIZES } from "../data/categories.js";
+import { CATEGORIES, categorySeo, getCategoryName, SIZES } from "../data/categories.js";
+import { Seo } from "../components/ScrollToTop.jsx";
 import { fetchAllProducts, getCachedAll, shuffleSeed, shuffled } from "../api/products.js";
 import { enhanceCustomImage } from "../api/orders.js";
 import { fitForUpload } from "../api/client.js";
@@ -75,11 +76,20 @@ export default function CategoryPage() {
   }, [slug, sort, apiSort, seed, isCustomPosters]);
 
   if (isCustomPosters) {
-    return <CustomPosterForm />;
+    return (
+      <>
+        <Seo {...categorySeo(slug)} />
+        <CustomPosterForm />
+      </>
+    );
   }
+
+  // Unknown or empty collections stay out of Google.
+  const thin = !CATEGORIES.some((c) => c.slug === slug) || !!error || (!loading && products.length === 0);
 
   return (
     <div className="mx-auto max-w-6xl px-5 py-14">
+      <Seo {...categorySeo(slug, products)} noindex={thin} />
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-4xl sm:text-5xl">{categoryName}</h1>

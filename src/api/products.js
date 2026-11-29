@@ -50,12 +50,15 @@ export async function fetchFeaturedProducts() {
 // The seed lives in sessionStorage (per browser tab), so going into a poster
 // and pressing Back lands on the same posters in the same spot. Collection
 // pages and the home rows share it.
+// Also kept in memory, so it stays the same within a visit even when storage
+// is blocked.
+let memorySeed = 0;
 export function shuffleSeed(fresh = false) {
-  let seed = 0;
+  let seed = memorySeed;
   try {
-    seed = Number(sessionStorage.getItem("xp_shuffle_seed")) || 0;
+    seed = Number(sessionStorage.getItem("xp_shuffle_seed")) || seed;
   } catch {
-    seed = 0;
+    // no storage (blocked, or the build-time prerender): use the memory copy
   }
   if (fresh || !seed) {
     seed = Math.floor(Math.random() * 2147483646) + 1;
@@ -65,6 +68,7 @@ export function shuffleSeed(fresh = false) {
       // storage unavailable: the shuffle just won't survive a reload
     }
   }
+  memorySeed = seed;
   return seed;
 }
 
