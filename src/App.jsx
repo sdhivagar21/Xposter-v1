@@ -173,6 +173,27 @@ function CustomerShell({ children }) {
 }
 
 export default function App() {
+  // While the page is scrolling, <html> gets .is-scrolling so decorative
+  // loops pause (see index.css) - one passive listener, a class toggle at the
+  // start and ~180ms after the end of each scroll.
+  useEffect(() => {
+    const root = document.documentElement;
+    let timer = 0;
+    const onScroll = () => {
+      if (timer) clearTimeout(timer);
+      else root.classList.add("is-scrolling");
+      timer = setTimeout(() => {
+        root.classList.remove("is-scrolling");
+        timer = 0;
+      }, 180);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (timer) clearTimeout(timer);
+      root.classList.remove("is-scrolling");
+    };
+  }, []);
   // Meta Pixel: index.html already sends a PageView on the first load. The site
   // switches pages without reloading, so send one more for each page change
   // after that (admin pages are skipped - they aren't shopper visits).

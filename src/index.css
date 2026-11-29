@@ -666,3 +666,23 @@ select[aria-invalid="true"] {
 @media (prefers-reduced-motion: reduce) {
   .drawer-item { animation: none; }
 }
+
+/* ---------- Smooth scrolling on phones ----------
+   Decorative loops (marquees, the deals ticker, glows, light sweeps) hold
+   still while the page is being scrolled (App.jsx adds .is-scrolling to
+   <html> during a scroll) and whenever they're out of sight (.offscreen,
+   set by an IntersectionObserver). Measured on a throttled phone profile,
+   these loops were about half of all main-thread work during a scroll. */
+html.is-scrolling .animate-marquee-left,
+html.is-scrolling .animate-marquee-right,
+html.is-scrolling .promo-ticker,
+html.is-scrolling .animate-glow-pulse,
+html.is-scrolling .animate-ping,
+html.is-scrolling .animate-logo-pulse,
+html.is-scrolling .hero-float,
+html.is-scrolling .deal-shine::after,
+.marquee-row.offscreen .animate-marquee-left,
+.marquee-row.offscreen .animate-marquee-right,
+.promo-ticker-wrap.offscreen .promo-ticker {
+  animation-play-state: paused;
+}

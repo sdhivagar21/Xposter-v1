@@ -46,12 +46,50 @@ export async function fetchFeaturedProducts() {
   return dedupe(data, hidden);
 }
 
-// Returns { [categorySlug]: [product, ...] } - up to `limit` newest per
-// category, for the homepage collection rows. Asks for a few extra so each
-// row is still full after duplicates are dropped.
-export async function fetchHomeSections(limit = 10) {
+// --- Shuffled order: a new mix every visit, stable while browsing ---------
+// The seed lives in sessionStorage (per browser tab), so going into a poster
+// and pressing Back lands on the same posters in the same spot. Collection
+// pages and the home rows share it.
+export function shuffleSeed(fresh = false) {
+  let seed = 0;
+  try {
+    seed = Number(sessionStorage.getItem("xp_shuffle_seed")) || 0;
+  } catch {
+    seed = 0;
+  }
+  if (fresh || !seed) {
+    seed = Math.floor(Math.random() * 2147483646) + 1;
+    try {
+      sessionStorage.setItem("xp_shuffle_seed", String(seed));
+    } catch {
+      // storage unavailable: the shuffle just won't survive a reload
+    }
+  }
+  return seed;
+}
+
+// Stable pseudo-random order: each poster gets a rank from (seed, id).
+export function shuffled(list, seed) {
+  const rank = (id) => {
+    let h = (2166136261 ^ seed) >>> 0;
+    for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0x5bd1e995);
+    return (h ^ (h >>> 15)) >>> 0;
+  };
+  return (list || [])
+    .map((p) => [rank(String(p.id)), p])
+    .sort((a, b) => a[0] - b[0])
+    .map((e) => e[1]);
+}
+
+// Returns { [categorySlug]: [product, ...] } for the homepage collection rows.
+// With a `seed`, each row is a random pick from the whole collection (the
+// backend shuffles with that seed); without one, the newest. Asks for a few
+// extra so each row is still full after duplicates are dropped.
+export async function fetchHomeSections(limit = 10, seed) {
   const [{ data }, hidden] = await Promise.all([
-    apiClient.get("/products/sections", { params: { limit: limit + 8 } }),
+    apiClient.get("/products/sections", { params: { limit: limit + 8, ...(seed ? { seed } : {}) } }),
     loadHidden(),
   ]);
   return Object.fromEntries(Object.entries(data || {}).map(([k, v]) => [k, dedupe(v, hidden).slice(0, limit)]));

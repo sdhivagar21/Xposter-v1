@@ -1,12 +1,11 @@
 import { Link, useLocation } from "react-router-dom";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { CATEGORIES, CATEGORY_TITLES, computeCartTotals, getSizeBySlug } from "../data/categories.js";
-import { fetchHomeSections, fetchFeaturedProducts, fetchProducts } from "../api/products.js";
+import { fetchHomeSections, fetchFeaturedProducts, fetchProducts, shuffleSeed, shuffled } from "../api/products.js";
 import CategoryChip from "../components/CategoryChip.jsx";
 import ProductCard from "../components/ProductCard.jsx";
 import PosterImage from "../components/PosterImage.jsx";
 import LoadingScreen from "../components/LoadingScreen.jsx";
-import { sortTamilMovies } from "../utils/tamilMoviesOrder.js";
 import snapshot from "../data/homeSnapshot.json";
 import wallData from "../data/wallSetups.json";
 import { useCart } from "../context/CartContext.jsx";
@@ -87,10 +86,25 @@ function WallTile({ wall, onOpen, priority = false, hidden = false }) {
   );
 }
 
+// Marking a looping strip "offscreen" pauses its animation (see index.css):
+// nothing animates out of sight, which keeps phones cool and scrolling smooth.
+function useOffscreenPause() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === "undefined") return undefined;
+    const io = new IntersectionObserver(([e]) => el.classList.toggle("offscreen", !e.isIntersecting), { rootMargin: "80px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return ref;
+}
+
 function WallMarquee({ walls, direction, onOpen, priority = false }) {
   const anim = direction === "left" ? "animate-marquee-left" : "animate-marquee-right";
+  const ref = useOffscreenPause();
   return (
-    <div className="marquee-row overflow-hidden">
+    <div ref={ref} className="marquee-row overflow-hidden">
       <div className={`flex w-max gap-3 ${anim}`}>
         {[...walls, ...walls].map((wall, i) => (
           <WallTile key={`${wall.slug}-${i}`} wall={wall} onOpen={onOpen} priority={priority && i < 3} hidden={i >= walls.length} />
@@ -831,19 +845,40 @@ const HERO_PICKS = [
   .filter((p) => p.wall)
   .map((p) => ({ ...p, totals: wallTotals(p.wall) }));
 
-function useHeroTicker(count, ms = 2600) {
-  const [i, setI] = useState(0);
-  useEffect(() => {
-    if (typeof window === "undefined" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    const t = setInterval(() => setI((n) => (n + 1) % count), ms);
-    return () => clearInterval(t);
-  }, [count, ms]);
-  return i;
-}
+// One shared 2.6s ticker for the hero word and the wall deck. It lives
+// outside React state on purpose: only those two small pieces re-render on
+// each tick, not the whole home page (that full re-render every 2.6s was a
+// visible hitch while scrolling on phones).
+const heroTicker = (() => {
+  let index = 0;
+  let timer = null;
+  const subs = new Set();
+  return {
+    subscribe(fn) {
+      subs.add(fn);
+      if (!timer && typeof window !== "undefined" && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+        timer = setInterval(() => {
+          index = (index + 1) % HERO_PICKS.length;
+          subs.forEach((f) => f());
+        }, 2600);
+      }
+      return () => {
+        subs.delete(fn);
+        if (!subs.size && timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      };
+    },
+    get: () => index,
+  };
+})();
+const useHeroIndex = () => useSyncExternalStore(heroTicker.subscribe, heroTicker.get, () => 0);
 
 // The rotating word. Every word sits in the same grid cell (invisible) so the
 // line keeps the width of the longest one and nothing jumps around.
-function HeroWord({ index }) {
+function HeroWord() {
+  const index = useHeroIndex();
   return (
     <span className="relative inline-grid align-baseline text-[var(--xp-accent-bright)]">
       {HERO_PICKS.map((p) => (
@@ -862,7 +897,8 @@ function HeroWord({ index }) {
 }
 
 // A deck of real wall photos in 3D; the front one matches the word.
-function HeroDeck({ index, onOpen }) {
+function HeroDeck({ onOpen }) {
+  const index = useHeroIndex();
   const n = HERO_PICKS.length;
   const pose = [
     "translate3d(0,0,0) rotateY(-14deg) rotateZ(-3deg) scale(1)",
@@ -937,7 +973,6 @@ export default function Home() {
     const t = setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
     return () => clearTimeout(t);
   }, [location.key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const heroIndex = useHeroTicker(HERO_PICKS.length);
 
   useEffect(() => {
     const t = setTimeout(() => setRowsShown(Infinity), 1200);
@@ -949,7 +984,7 @@ export default function Home() {
 
     // Only pulls up to 10 newest posters per category (server-side) plus the
     // featured set for the wall - not the entire catalog.
-    Promise.all([fetchHomeSections(10), fetchFeaturedProducts()])
+    Promise.all([fetchHomeSections(10, shuffleSeed()), fetchFeaturedProducts()])
       .then(([sectionsData, featured]) => {
         if (cancelled) return;
         setSections(sectionsData);
@@ -980,13 +1015,13 @@ export default function Home() {
 
   const promoPosters = [...rows.rowA, ...rows.rowB].filter((p) => p.image).slice(0, 3);
 
-  const categoriesWithProducts = CATEGORIES.map((cat) => {
-    const products = sections[cat.slug] || [];
-    return {
-      ...cat,
-      products: cat.slug === "tamil-movies" ? sortTamilMovies(products) : products,
-    };
-  }).filter((cat) => cat.products.length > 0);
+  // Every row is a random pick from its whole collection, new each visit and
+  // the same while browsing (same seed as the collection pages).
+  const seed = useMemo(() => shuffleSeed(), []);
+  const categoriesWithProducts = CATEGORIES.map((cat) => ({
+    ...cat,
+    products: shuffled(sections[cat.slug] || [], seed),
+  })).filter((cat) => cat.products.length > 0);
 
   return (
     <div>
@@ -1010,7 +1045,7 @@ export default function Home() {
               <span className="block whitespace-nowrap">Don&apos;t buy a poster.</span>
               <span className="block whitespace-nowrap">Build a wall of</span>
               <span className="mt-1 block text-[1.3em] leading-[0.95]">
-                <HeroWord index={heroIndex} />
+                <HeroWord />
               </span>
             </h1>
             <p className="animate-hero-rise mt-5 max-w-lg text-sm leading-relaxed text-white/70 sm:text-base" style={{ animationDelay: "0.16s" }}>
@@ -1026,7 +1061,7 @@ export default function Home() {
             </div>
           </div>
           <div className="hidden lg:block">
-            <HeroDeck index={heroIndex} onOpen={setOpenWall} />
+            <HeroDeck onOpen={setOpenWall} />
           </div>
         </div>
 
@@ -1141,7 +1176,7 @@ export default function Home() {
           className="group relative grid items-center gap-6 overflow-hidden border border-[var(--xp-accent)] bg-[linear-gradient(120deg,rgba(201,162,76,0.22),rgba(12,11,9,0.2)_55%,rgba(201,162,76,0.12))] px-6 py-7 sm:grid-cols-[1.1fr_1fr] sm:px-10 sm:py-9"
         >
           <div
-            className="animate-glow-pulse pointer-events-none absolute -left-20 -top-24 h-64 w-64 rounded-full bg-[var(--xp-accent)]/25 blur-[90px]"
+            className="animate-glow-pulse pointer-events-none absolute -left-36 -top-40 h-96 w-96 rounded-full bg-[radial-gradient(circle,rgba(201,162,76,0.3)_0%,transparent_65%)]"
             aria-hidden="true"
           />
           <div className="relative">

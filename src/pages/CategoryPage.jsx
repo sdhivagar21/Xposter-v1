@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { getCategoryName, SIZES } from "../data/categories.js";
-import { fetchAllProducts, getCachedAll } from "../api/products.js";
+import { fetchAllProducts, getCachedAll, shuffleSeed, shuffled } from "../api/products.js";
 import { enhanceCustomImage } from "../api/orders.js";
 import { fitForUpload } from "../api/client.js";
 import { useCart } from "../context/CartContext.jsx";
@@ -15,42 +15,9 @@ const SORT_OPTIONS = [
   { id: "price-desc", label: "Price: High to Low" },
 ];
 
-// Collections open shuffled. The mix is new for every visit (per browser tab)
-// but stays the same while the visitor browses, so going into a poster and
-// pressing Back lands on the same spot. Tapping "Shuffle" again reshuffles.
-function shuffleSeed(fresh = false) {
-  let seed = 0;
-  try {
-    seed = Number(sessionStorage.getItem("xp_shuffle_seed")) || 0;
-  } catch {
-    seed = 0;
-  }
-  if (fresh || !seed) {
-    seed = Math.floor(Math.random() * 2147483646) + 1;
-    try {
-      sessionStorage.setItem("xp_shuffle_seed", String(seed));
-    } catch {
-      // storage unavailable: the shuffle just won't survive a reload
-    }
-  }
-  return seed;
-}
-
-// Stable pseudo-random order: each poster gets a rank from (seed, id).
-function shuffled(list, seed) {
-  const rank = (id) => {
-    let h = (2166136261 ^ seed) >>> 0;
-    for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
-    h ^= h >>> 13;
-    h = Math.imul(h, 0x5bd1e995);
-    return (h ^ (h >>> 15)) >>> 0;
-  };
-  return list
-    .map((p) => [rank(String(p.id)), p])
-    .sort((a, b) => a[0] - b[0])
-    .map((e) => e[1]);
-}
-
+// Collections open shuffled: a new mix every visit (per browser tab), the
+// same while browsing, so Back lands on the same spot. Tapping "Shuffle"
+// again reshuffles. Tamil Movies is shuffled like every other collection.
 const arrange = (list, sort, seed) => (sort === "shuffle" ? shuffled(list, seed) : list);
 
 export default function CategoryPage() {

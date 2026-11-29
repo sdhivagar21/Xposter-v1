@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useCart } from "../context/CartContext.jsx";
 import { useWishlist } from "../context/WishlistContext.jsx";
@@ -15,6 +15,15 @@ const TICKER = [
 ];
 
 export default function Header() {
+  const tickerRef = useRef(null);
+  // The ticker stops looping once it has scrolled out of sight (index.css).
+  useEffect(() => {
+    const el = tickerRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return undefined;
+    const io = new IntersectionObserver(([e]) => el.classList.toggle("offscreen", !e.isIntersecting));
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const { itemCount, setDrawerOpen } = useCart();
@@ -27,6 +36,7 @@ export default function Header() {
           led by Buy 2 Get 1. Scrolls away with the page rather than staying
           sticky, so it doesn't eat into the header's own sticky space. */}
       <Link
+        ref={tickerRef}
         to="/collections"
         aria-label="Buy 2 Get 1 free on every poster - shop now"
         className="promo-ticker-wrap relative block overflow-hidden bg-[var(--xp-accent)] text-[#0c0b09]"
@@ -49,7 +59,7 @@ export default function Header() {
         </div>
       </Link>
 
-      <header className="sticky top-0 z-30 border-b border-[var(--xp-border)] bg-[var(--xp-bg)]/90 backdrop-blur">
+      <header className="sticky top-0 z-30 border-b border-[var(--xp-border)] bg-[var(--xp-bg)]/[0.97] sm:bg-[var(--xp-bg)]/90 sm:backdrop-blur">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-5 py-4">
           <div className="flex items-center gap-3">
             <button
